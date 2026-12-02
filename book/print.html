@@ -37,10 +37,10 @@
             const path_to_root = "";
             const default_light_theme = "ayu";
             const default_dark_theme = "ayu";
-            window.path_to_searchindex_js = "searchindex-b8b66ffb.js";
+            window.path_to_searchindex_js = "searchindex-8c8bb8b8.js";
         </script>
         <!-- Start loading toc.js asap -->
-        <script src="toc-8198d451.js"></script>
+        <script src="toc-88eb4745.js"></script>
     </head>
     <body>
     <div id="mdbook-help-container">
@@ -931,6 +931,40 @@ any one core: whoever gets to polling first runs it, everyone else’s completio
 arrives like any other I/O, and a busy core is never woken to do someone else’s
 fsync.</p>
 </blockquote>
+<h2 id="when-a-commit-fails-what-the-caller-may-conclude"><a class="header" href="#when-a-commit-fails-what-the-caller-may-conclude">When a commit fails: what the caller may conclude</a></h2>
+<p>A failed commit says which of three things happened (<code>defra.txn.commit_outcome</code>):</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Outcome</th><th>Meaning</th><th>HTTP body</th><th>CLI exit</th></tr>
+</thead>
+<tbody>
+<tr><td>committed</td><td>durable and visible</td><td>200, empty</td><td>0</td></tr>
+<tr><td><code>aborted</code></td><td>nothing landed: running it again is safe</td><td>409 conflict, the refusal’s own status for any other refusal, or 404 for a transaction the registry retains as aborted</td><td>3</td></tr>
+<tr><td><code>indeterminate</code></td><td>it may have landed: only a read after the node recovers tells</td><td>500 or 507, or 404 when nothing or a commit is retained</td><td>4</td></tr>
+</tbody>
+</table>
+</div>
+<p>The engine’s answer is classed where it is given
+(<a href="https://github.com/sourcenetwork/defradb.rs/blob/main/crates/engine/storage/src/backends/regolith/transaction.rs"><code>commit_failure</code></a>):
+regolith documents what it refuses before applying anything (a conflict, a stall, a
+closed handle, a content mismatch, a panicking callback), and every other failure, an
+I/O error while the log record syncs first of all, may come after the record reached
+disk. The storage error carries that class through the database and query layers. The
+registry’s <code>commit_error</code> answers every other commit failure <code>aborted</code>, since each one
+came before the storage commit or was one of those refusals. The registry retains the
+class (<code>GET /api/v0/tx/{id}</code> answers it), and the wire sends it as <code>outcome</code>.</p>
+<p>The Rust client never resends a write after a 408, 500, 502 or 504: the resend would
+hide the answer or apply the write twice, and a 408 leaves the request running on the
+server. When such an answer carries no <code>outcome</code>, or a write sent gets no whole answer
+back (a timeout, a closed connection, a success whose body was cut off), the client
+concludes <code>indeterminate</code> itself and the CLI exits 4. A request that commits nothing (a
+read, a GraphQL query, a statement in an open transaction, a begin or a discard) carries
+no outcome, not even an <code>indeterminate</code> the server sent (a stopping node marks every
+request but a GET that way, since it cannot tell a GraphQL query from a mutation), so its
+failure exits 1. The model is
+<a href="https://github.com/sourcenetwork/defradb.rs/blob/main/proofs/tla/CommitOutcome.tla"><code>proofs/tla/CommitOutcome.tla</code></a>,
+the wire encoding’s proof <code>proofs/lean/CommitOutcome.lean</code>.</p>
 <div style="break-before: page; page-break-before: always;"></div>
 <h1 id="conflict-rules"><a class="header" href="#conflict-rules">Conflict rules</a></h1>
 <p>This chapter is the complete rule table: for each kind of interaction a transaction can
@@ -1103,6 +1137,100 @@ documents’ work interleaves freely), the idle sweep is just another message, a
 there is no mutex to hold across an await, leak on panic, or convoy under load.</p>
 </blockquote>
 <div style="break-before: page; page-break-before: always;"></div>
+<h1 id="what-a-unique-index-guarantees"><a class="header" href="#what-a-unique-index-guarantees">What a unique index guarantees</a></h1>
+<p>This chapter is the promise a client gets when two writers on one node race on a value a
+unique index covers (#3265). It states today’s behaviour as the guarantee; nothing here
+changes which reads are validated. Each cell says where it comes from: <strong>verified</strong> means
+a named test pins it, <strong>by regolith contract</strong> means it follows from regolith’s documented
+validation and is not tested here.</p>
+<h2 id="per-operation-and-commit-mode"><a class="header" href="#per-operation-and-commit-mode">Per operation and commit mode</a></h2>
+<p>Two writers each add, or update a different document to, the same non-nil value of a
+field with <code>@index(unique: true)</code>, a value no committed document holds yet. Exactly one
+commits. (When another document already holds it, both are refused and neither
+commits.) An autocommit loser is told of the unique violation when its retry
+budget allows at least one re-run (<code>with_max_txn_retries</code>, 5 by default); with
+none, it gets the retry-exhausted error. What the other is told:</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Writer’s commit mode</th><th>The loser is told</th><th>Source</th></tr>
+</thead>
+<tbody>
+<tr><td>Autocommit create (GraphQL <code>add_*</code>)</td><td><code>can not index a doc's field(s) that violates unique index. DocID: …, &lt;field&gt;: &lt;value&gt;</code>, code <code>UNIQUE_CONSTRAINT_VIOLATION</code>; nothing stored</td><td>verified: testo <code>index::unique_refusal_code</code>, db <code>write::conflict_reasons::every_round_of_a_free_unique_race_has_one_winner_and_one_typed_refusal</code></td></tr>
+<tr><td>Autocommit update (GraphQL <code>update_*</code>)</td><td><code>failed to update index: &lt;same text&gt;. IndexName: …</code>, code <code>UNIQUE_CONSTRAINT_VIOLATION</code>; the document keeps its old value</td><td>verified: testo <code>index::unique_refusal_code::an_update_refused_by_a_unique_index_carries_its_code</code></td></tr>
+<tr><td>Explicit transaction, embedded (in-process)</td><td>the second commit fails with <code>transaction conflict. Please retry</code>; nothing it wrote stays; re-running its create meets the unique code</td><td>verified: testo <code>txn::unique_isolation</code></td></tr>
+<tr><td>Explicit transaction, HTTP</td><td>the commit fails with <code>transaction conflict. Please retry</code> and no <code>code</code>; the re-run’s mutation carries <code>UNIQUE_CONSTRAINT_VIOLATION</code></td><td>verified for the text and the re-run’s code: testo <code>txn::unique_isolation</code> (Rust HTTP client). The commit answers <code>409</code> with <code>{"error": "transaction conflict. Please retry", "outcome": "aborted"}</code> (<code>commit_error_response</code> in <code>crates/surfaces/http/src/handlers/graphql/transactions.rs</code>); that status and receipt were observed against a running node and are not pinned by a test</td></tr>
+<tr><td>Explicit transaction, CLI</td><td>the same commit text; the CLI prints messages only, so no code is shown</td><td>verified for the text: testo <code>txn::unique_isolation::the_second_commit_of_a_unique_value_is_a_conflict</code></td></tr>
+<tr><td>REST document create (<code>POST /collections/{name}</code>)</td><td><code>409</code> with the unique text and <code>"code": "UNIQUE_CONSTRAINT_VIOLATION"</code>; nothing stored</td><td>verified: testo <code>index::unique_refusal_code::a_document_add_refused_by_a_unique_index_carries_its_code</code> (the Rust HTTP client’s <code>AddDoc</code> posts to this route), plus the <code>handlers::documents</code> and <code>error</code> unit tests in <code>crates/surfaces/http</code></td></tr>
+<tr><td><code>commit</code> and <code>commit_nowait</code></td><td>identical: a commit on a worker’s queue uses <code>commit_nowait</code>, which validates exactly as <code>commit</code> does</td><td>by regolith contract: regolith v0.2.5 <code>src/transaction/nowait.rs:1-6</code>; <code>RegolithTxn::commit</code></td></tr>
+</tbody>
+</table>
+</div>
+<p>The loser loses because the write path’s check of the unique entry
+(<code>UniqueIndex::save</code>, a <code>has</code> of the entry key) is a validated Ordinary read: a commit of
+that key after the loser’s snapshot aborts it. That validation is regolith’s
+(<code>RepeatableRead.tla</code>, <code>MC_DefraLevel_*</code>), assumed here. The race itself, in both modes, is
+modeled by <code>proofs/tla/ClientUniqueAdmission.tla</code>; the words and codes by
+<code>proofs/lean/UniqueRefusal.lean</code>.</p>
+<h2 id="scope"><a class="header" href="#scope">Scope</a></h2>
+<ul>
+<li><strong>Non-nil values only.</strong> A nil value is never checked: its entry key carries the DocID,
+so any number of documents may hold nil (verified: <code>nil_values_are_not_refused</code>). A
+filter for nil is a prefix scan of those entries and decides nothing either (verified:
+<code>a_nil_writers_filter_for_nil_decides_nothing</code>).</li>
+<li><strong>No index, no refusal.</strong> Without a unique index, a filtered read for the value is a
+plain scan that decides nothing, so both writers commit (verified:
+<code>without_an_index_both_commit</code>). This differs from Go, whose store validates the scan
+and aborts the second explicit commit with <code>transaction conflict. Please retry</code>; the
+test is listed in <code>.github/testo/divergences.txt</code>.</li>
+<li><strong>A filter read is not a decision.</strong> The house rule is that a query read is never
+validated (AGENTS.md § Reads and writes), and the unique-index equality plan keeps it:
+it reads the entry with an unvalidated <code>get_parts(key, &amp;[])</code>, so a transaction that only
+filtered for a value it does not write still commits when another writer adds that
+value, and so does one that writes nil (verified: <code>txn::unique_filter_read</code>
+<code>a_unique_eq_filter_read_does_not_fail_the_commit</code> and
+<code>a_nil_writers_unique_filter_read_does_not_fail_the_commit</code>). The model configurations
+<code>MC_ClientUniqueAdmission_Red_FilterReadDecides</code> and
+<code>MC_ClientUniqueAdmission_Red_FilterReadDecidesNil</code> plant the validated read the plan
+used before #3379 and break the rule. Go validates the read and aborts the commit; those
+tests are listed in <code>.github/testo/divergences.txt</code>.</li>
+<li><strong>One document is not a unique race.</strong> Two updates of the same document to one value
+leave one document holding it: <code>UniqueIndex::update</code> accepts an entry its own DocID
+holds, so the re-run of an autocommit update that lost finds its own document there
+and both commit (from the code, not tested here).</li>
+<li><strong>Identical documents are a DocID race.</strong> Two creates with identical content have the
+same DocID and race on the DocID mapping before any unique entry; the tests use
+documents that differ in another field.</li>
+</ul>
+<h2 id="refusal-kinds"><a class="header" href="#refusal-kinds">Refusal kinds</a></h2>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Kind</th><th>Where</th><th>Message</th><th>Code</th></tr>
+</thead>
+<tbody>
+<tr><td>Transaction conflict</td><td>an explicit commit</td><td><code>transaction conflict. Please retry</code></td><td>none; HTTP <code>409</code></td></tr>
+<tr><td>Unique violation</td><td>a GraphQL mutation</td><td>the index’s text, naming the writer’s DocID and value</td><td><code>UNIQUE_CONSTRAINT_VIOLATION</code></td></tr>
+<tr><td>Unique violation</td><td>REST</td><td>the same text</td><td>HTTP <code>409</code>, <code>"code": "UNIQUE_CONSTRAINT_VIOLATION"</code></td></tr>
+</tbody>
+</table>
+</div>
+<p>The code is additive: the message is unchanged, and Go reports no code. The CLI prints
+no code either, but a unique refusal it gets over HTTP now prints the message alone,
+without the <code>server returned error: </code> prefix it carried before: a script that matched
+that prefix must match the message instead. Changing either the
+message or the code is a breaking change for clients and goes through a requirement
+(<code>reqs/defra/txn-isolation.md</code>) first.</p>
+<h2 id="boundaries"><a class="header" href="#boundaries">Boundaries</a></h2>
+<ul>
+<li><strong>Peers.</strong> Replication does not refuse: a merge that brings a second document holding a
+value resolves the collision and publishes a <code>UniqueIndexConflict</code> event after it
+commits (<code>crates/database/db/src/merge/merge_handler/composite.rs</code>). Which document
+keeps the entry is the merge’s rule and is not part of this guarantee.</li>
+<li><strong>Backends.</strong> regolith is the only storage engine, so the guarantee holds on every
+target (server, embedded, WASM) by the same validation.</li>
+</ul>
+<div style="break-before: page; page-break-before: always;"></div>
 <h1 id="reads"><a class="header" href="#reads">Reads</a></h1>
 <p>defradb.rs reads through one mechanism family, chosen by a single question: <em>what does
 the decision depend on?</em> The next chapter is the decision table, the diagram is the map.</p>
@@ -1265,6 +1393,92 @@ composite block’s CID (<a href="https://github.com/sourcenetwork/defradb.rs/bl
 any node that has the same genesis block computes the same DocID, which is what makes
 replication, dedup and the once-keys of the arrival journal possible.</p>
 <p>The CID itself is not recoverable from the DocID string; it lives in the DAG.</p>
+<h3 id="a-signed-creates-docid-is-known-before-it-commits"><a class="header" href="#a-signed-creates-docid-is-known-before-it-commits">A signed create’s DocID is known before it commits</a></h3>
+<p>The guarantee: a document’s ID is <code>derive_doc_id</code> of its genesis composite block’s CID
+(<code>DocID::new_v0</code>, <a href="https://github.com/sourcenetwork/defradb.rs/blob/main/crates/database/db/src/block/builder/mod.rs"><code>crates/database/db/src/block/builder/mod.rs</code></a>).
+When the create is signed, <code>compute_document_blocks</code> signs each field block before
+taking its CID, links those CIDs from the composite, and signs the composite before
+taking its CID. Every field signature, the composite signature and the collection
+version ID are therefore part of the ID, and whoever builds or verifies the blocks knows
+the ID before anything commits. No path gives a committed document another ID, except
+backup import and the store-upgrade re-key of legacy documents (below). Requirements:
+<code>reqs/defra/document-id.md</code>; proof: <code>proofs/lean/Cid/SignedGenesis.lean</code>
+(<code>node_commits_precomputed</code>, <code>client_signed_commits_precomputed</code>,
+<code>peer_commits_creators_id</code>, each beside a RED theorem that drops its check, and
+<code>rekey_moves_a_legacy_id</code>).</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Path</th><th>Where the ID is first known</th><th>What holds</th><th>Test</th></tr>
+</thead>
+<tbody>
+<tr><td>Node-signed, autocommit</td><td>the mutation response</td><td>stored under the ID it returned</td><td><code>txn::signed_doc_id::an_autocommit_node_signed_create_stores_the_id_it_returned</code></td></tr>
+<tr><td>Node-signed, explicit transaction</td><td>the mutation response, before commit</td><td>the commit keeps it</td><td><code>txn::signed_doc_id::a_node_signed_create_in_a_txn_commits_the_id_it_returned_{ed25519,secp256k1}</code></td></tr>
+<tr><td>Client-signed, embedded</td><td><code>graph.doc_id()</code>, before sending</td><td><code>TxnNode::execute_verified_create</code> commits <code>graph.doc_id()</code> or discards the transaction</td><td><code>signature::client_signed::*</code> (in-process)</td></tr>
+<tr><td>Client-signed, rust-http</td><td><code>graph.doc_id()</code>, before sending</td><td>the Rust client refuses an out-of-graph wave and a different <code>_docID</code></td><td><code>signature::client_signed::*</code> (rust-http)</td></tr>
+<tr><td>P2P merge</td><td>the creator’s response</td><td>the peer keeps a block only when it hashes to the CID it arrived under (<code>verify_block_cid</code> on a replicator push, gossip, block sync and CAR fetch; <code>verify_hash</code> on a bitswap fetch) and derives the ID from that CID</td><td><code>signature::doc_id_determinism::a_peer_shows_the_creators_doc_id</code>, <code>signature::peer::*</code></td></tr>
+<tr><td>Lens migration</td><td>unchanged</td><td>a migration rewrites field values, never the genesis, so the document is read under its ID</td><td><code>collection_version::migrations::query::with_doc_id::collection_migration_query_by_doc_id</code> (unsigned)</td></tr>
+<tr><td>Store-upgrade re-key</td><td>not kept for a legacy ID</td><td><code>resolve_legacy_identities</code> maps a legacy document to its genesis’s ID; a stored ID that differs becomes an alias</td><td>none: no legacy-store fixture</td></tr>
+<tr><td>Backup import</td><td>kept only when the same genesis is rebuilt</td><td>a new create under its genesis’s ID; a file ID that differs becomes an alias</td><td><code>backup::simple::import_alias::*</code></td></tr>
+</tbody>
+</table>
+</div>
+<p>The HTTP guarantee is the client’s. The server’s websocket signer (<code>SessionSigner</code>)
+checks each signature against the session key and compares no ID, so a websocket
+client that signs whatever it is sent gets no guarantee beyond the <code>_docID</code> in the
+response. go-http and cli have no client-signed create.</p>
+<p>Encrypted creates are not client-signable. Their ciphertext is memoized per request, so
+a retried attempt keeps the ID, but two separate creates of the same content differ.</p>
+<p>Signature determinism by key type:</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Key type</th><th>Same key and content, same ID?</th><th>Test</th></tr>
+</thead>
+<tbody>
+<tr><td>Ed25519</td><td>yes</td><td><code>signature::doc_id_determinism::the_same_key_and_content_give_the_same_doc_id_ed25519</code></td></tr>
+<tr><td>Secp256k1 (RFC 6979)</td><td>yes</td><td><code>signature::doc_id_determinism::the_same_key_and_content_give_the_same_doc_id_secp256k1</code></td></tr>
+<tr><td>Secp256r1 (remote or Secure Enclave, randomized ECDSA)</td><td>no</td><td>not run</td></tr>
+<tr><td>BLS through Orbis</td><td>yes by BLS uniqueness</td><td>not run</td></tr>
+<tr><td>Any other remote signer</td><td>no guarantee</td><td>—</td></tr>
+</tbody>
+</table>
+</div>
+<p>A different key always gives a different ID, because the signature block names its
+public key (<code>signature::doc_id_determinism::a_different_key_gives_a_different_doc_id</code>).</p>
+<p>A create whose ID is already stored is refused, and nothing is written:</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Stored state</th><th>Text (all clients)</th><th>Code (in-process, rust-http)</th><th>REST status</th></tr>
+</thead>
+<tbody>
+<tr><td>live</td><td><code>a document with the given ID already exists. DocID: &lt;id&gt;</code></td><td><code>DOCUMENT_ALREADY_EXISTS</code></td><td>409</td></tr>
+<tr><td>deleted</td><td><code>a document with the given ID has been deleted. DocID: &lt;id&gt;</code></td><td><code>DOCUMENT_DELETED</code></td><td>400</td></tr>
+</tbody>
+</table>
+</div>
+<p>The code travels in a GraphQL error’s <code>extensions.code</code> and in the REST error body’s
+<code>code</code> field, which defradb.rs adds beside Go’s <code>error</code> (as it does for <code>STORAGE_FULL</code>).
+cli prints the text alone, as Go’s CLI does, and a Go node sends no code. Tests:
+<code>mutation::add::signed_duplicate::*</code>.</p>
+<p>What counts as breaking the guarantee: changing the DocID version or its derivation;
+leaving a field signature or the composite signature out of the CID (or adding one in);
+leaving the collection version ID out of the genesis; any path that re-signs a genesis or
+commits a document under an ID other than its precomputed one; removing the committed-ID
+check of <code>TxnNode::execute_verified_create</code> or of the Rust client’s signing conversation.</p>
+<p>There are two documented exceptions. Backup import is a stopgap: it creates each
+document again on the importing node, so the document gets its new genesis’s ID, and
+the ID the file names is kept as an alias of it (<code>set_doc_id_alias</code>). The ID is the
+file’s again only when the importing node rebuilds the same genesis: the same signing
+key with a signer that ignores its nonce (or no signing), the same collection version
+and the same field values; then there is no alias to keep. An ID-preserving
+migration built on collection configuration and the document DAG is meant to replace
+it. The store-upgrade re-key (<code>resolve_legacy_identities</code> in
+<code>crates/database/db/src/definition/migration/shortid.rs</code>, run on every open) maps each
+legacy document to the ID of its genesis, and keeps a stored ID that differs as an
+alias. A document created under the current derivation already has its genesis’s ID,
+so the re-key leaves it alone; no test covers a legacy store.</p>
 <h2 id="short-ids"><a class="header" href="#short-ids">Short IDs</a></h2>
 <p>Locally, every document also gets a compact <strong>short ID</strong>: a u64 allocated from
 <code>/seq/doc</code> in ranges of 1024 by a lock-free CAS allocator (<a href="https://github.com/sourcenetwork/defradb.rs/blob/main/crates/database/db/src/docid/map.rs"><code>crates/database/db/src/docid/map.rs</code></a>).
@@ -1691,7 +1905,7 @@ and management operations.</li>
 data; Vera decisions happen at the edge, with their staleness documented. The
 chapters:</p>
 <ul>
-<li><a href="#the-zanzibar-engine">The Zanzibar engine</a>: policies, relations, tuple-to-userset evaluation,
+<li><a href="#the-zanzibar-engine">The Zanzibar engine</a>: policies and the rules for writing one, relations,
 the goal-tree checker.</li>
 <li><a href="#dac-and-nac">DAC and NAC</a>: the document and node scopes, registration, the bypass
 privilege.</li>
@@ -1709,12 +1923,9 @@ tuples.</p>
 <p>Three nouns:</p>
 <ul>
 <li><strong>Policies</strong> (<code>Policy</code>, <code>Resource</code>, <code>Relation</code>, <code>Subject</code>): a policy names resource
-types, relations on them, and permission expressions over those relations. DefraDB’s
-DPI format is a small YAML dialect (<code>crates/engine/acp/src/policy_yaml/</code>); the default
-document policy (used when a collection carries no explicit one) has an <code>owner</code>
-relation, an <code>admin</code> computed from <code>owner</code>, direct <code>reader</code>/<code>updater</code>/<code>deleter</code>
-relations, and <code>read</code>/<code>update</code>/<code>delete</code> permissions computed as unions over owner,
-admin and the direct relations.</li>
+types, relations on them, and permission expressions over those relations. Policies
+are written in acp_core’s YAML format, parsed and checked by
+<code>crates/engine/acp/src/policy_yaml/</code> (<a href="#writing-a-policy">Writing a policy</a> below).</li>
 <li><strong>Relationship tuples</strong>: <code>(resource, relation, subject)</code> facts, stored under
 <code>a/zanzibar/</code> as Ordinary keys. Subjects can be actors, wildcards, or usersets
 (a subject that is itself a relation on another object).</li>
@@ -1724,6 +1935,79 @@ this permission on this resource” (<code>crates/building-blocks/zanzibar/src/e
 resource), <code>TupleToUserset</code> (follow a tuple relation to a target, then evaluate a
 computed relation there), and the set operations <code>Union</code>, <code>Intersection</code>, <code>Difference</code>.</li>
 </ul>
+<h2 id="writing-a-policy"><a class="header" href="#writing-a-policy">Writing a policy</a></h2>
+<p>A DAC policy is acp_core’s YAML: a <code>name</code>, and <code>resources</code>, each with <code>relations</code> (who
+can be named, by <code>types</code>) and <code>permissions</code> (an <code>expr</code> over the resource’s relations and
+permissions). The rules, as <code>crates/engine/acp/src/policy_yaml/</code> applies them:</p>
+<ul>
+<li><strong><code>owner</code> is implicit and reserved.</strong> Every resource gets an <code>owner</code> relation, held by
+the identity that creates the document. A policy that declares a relation named <code>owner</code>
+is refused (<code>'owner` is a reserved relation name</code>).</li>
+<li><strong>The owner holds every permission.</strong> Each permission’s expression is joined to
+<code>owner</code> by union, and a permission with no <code>expr</code> grants the owner alone. An expression
+that names the resource’s own <code>owner</code> is refused (<code>permission cannot reference `owner` relation</code>, <code>go.acp.dac.policy.invalid</code>); <code>parent-&gt;owner</code>, the owner of the object
+<code>parent</code> names, is accepted, as in acp_core. No expression can take a permission away
+from the owner: <code>reader - blocked</code> means <code>owner + (reader - blocked)</code>.</li>
+<li><strong><code>spec: defra</code>.</strong> A policy that sets it must give every resource <code>read</code> and <code>write</code>
+permissions, and its <code>read</code> is joined to <code>write</code>: whoever holds <code>write</code> reads too, so
+there a <code>read</code> with no <code>expr</code> grants the owner and the <code>write</code> holders.</li>
+<li><strong>Operators.</strong> <code>+</code> is union, <code>-</code> difference, <code>&amp;</code> intersection, and <code>rel-&gt;perm</code> follows
+relation <code>rel</code> to the object it names and checks <code>perm</code> there. They have equal
+precedence and apply left to right; parentheses group. This is the grammar of
+acp_core’s <code>PermissionExpr.g4</code>, the parser Go uses.</li>
+<li><strong>Relation types.</strong> <code>actor</code> admits any actor DID or the all-actors wildcard <code>*</code>,
+<code>actor:individual</code> one DID only, a resource name an object of that resource (the target
+of <code>rel-&gt;perm</code>), and <code>resource-&gt;relation</code> a userset.</li>
+<li><strong>What a collection needs.</strong> <code>@policy(id, resource)</code> accepts a resource that has <code>read</code>,
+<code>update</code> and <code>delete</code> permissions (<code>go.acp.dac.link.accepted</code>,
+<code>go.acp.dac.link.bad-policy</code>). Whoever can update or delete a document can also read
+it (<code>DocumentPermission::implies_read_permissions</code>).</li>
+<li><strong><code>manages</code>.</strong> A relation’s <code>manages: [rel, ...]</code> lets its holders add and remove tuples
+of those relations; the owner may always do so, and nobody else may
+(<code>PolicyResource::get_managers_for_relation</code>, <code>go.acp.dac.relationship.manager</code>).
+Managing a relation grants no read, update or delete by itself. <code>owner</code> cannot be
+managed.</li>
+<li><strong><code>create</code>.</strong> A resource’s <code>create: {parent: &lt;relation&gt;, requires: &lt;permission&gt;}</code> admits
+a new document only if its creator holds <code>requires</code> on the parent object it names. Its
+collection must then pass <code>parentField</code> in <code>@policy</code>, and only then
+(<code>defra.acp.parent_registration</code>; <a href="#parent-authorized-document-creation">Parent-authorized document
+creation</a>).</li>
+</ul>
+<p>An example, in which a file is readable by its readers, its editors and the readers of
+its directory, except anyone blocked:</p>
+<pre><code class="language-yaml">name: filesystem
+resources:
+  - name: directory
+    relations:
+      - name: reader
+        types: [actor]
+    permissions:
+      - name: read
+        expr: reader
+      - name: update
+      - name: delete
+  - name: file
+    relations:
+      - name: reader
+        types: [actor]
+      - name: editor
+        types: [actor]
+      - name: blocked
+        types: [actor]
+      - name: parent
+        types: [directory]
+    permissions:
+      - name: read
+        expr: (reader + editor + parent-&gt;read) - blocked
+      - name: update
+        expr: editor - blocked
+      - name: delete
+</code></pre>
+<p>With collections <code>type Directory @policy(id: "&lt;id&gt;", resource: "directory")</code> and
+<code>type File @policy(id: "&lt;id&gt;", resource: "file")</code>, the <code>parent</code> edge is a relationship
+whose target names the directory: <code>defradb client acp document relationship add --collection File --docID &lt;file&gt; --relation parent --actor directory:&lt;directory&gt;</code>. A
+reader of that directory then reads the file, until they are added to <code>blocked</code>; the
+owner still reads it if added to <code>blocked</code> too.</p>
 <h2 id="evaluation"><a class="header" href="#evaluation">Evaluation</a></h2>
 <p>The checker is a goal-tree search with cycle detection
 (<a href="https://github.com/sourcenetwork/defradb.rs/blob/main/crates/building-blocks/zanzibar/src/engine/evaluate.rs"><code>crates/building-blocks/zanzibar/src/engine/evaluate.rs</code></a>):</p>
@@ -1741,9 +2025,16 @@ unbounded;</li>
 (an <code>Atom</code>-swapped lookup table, <a href="https://github.com/sourcenetwork/defradb.rs/blob/main/crates/engine/acp/src/policy_cache.rs"><code>crates/engine/acp/src/policy_cache.rs</code></a>) that reads never lock
 to consult.</p>
 <h2 id="policy-identity"><a class="header" href="#policy-identity">Policy identity</a></h2>
-<p>Policy IDs come from the engine’s <code>Db::allocate</code> (the same atomic allocator as short
-IDs), so two replicas allocate distinct policies without coordination, and a policy body
-is content-checked: a different body under an existing ID is a typed error, not a
+<p>A local ACP names a policy as Go’s acp_core does: a SHA-256 of the policy’s name,
+resources, relations and permissions, hashed again with a counter
+(<code>policy_yaml::generate_policy_id</code>). The counter comes from the engine’s <code>Db::allocate</code>
+(the same atomic allocator as short IDs, <code>PersistentZanzibarStore::next_policy_counter</code>),
+so two adds of one body get two IDs (<code>go.acp.dac.policy.ids</code>). A policy that uses
+<code>actor:individual</code> or a <code>create</code> rule, which acp_core cannot express, also hashes those
+(under <code>defra/individual-actor/v1</code> and <code>defra/parent-registration/v1</code>), so its ID is not
+one acp_core would compute. Vera names its policies
+itself (<a href="#vera-external-policy-decisions">Vera</a>). A policy body is content-checked: a different body under an
+existing ID is a typed error (<code>a different policy already exists under ID ...</code>), not a
 silent overwrite.</p>
 <blockquote>
 <p><strong>Why Zanzibar, and why fail-closed on indeterminate.</strong> Relationship tuples express
@@ -1759,18 +2050,25 @@ that guesses is a vulnerability with good manners.</p>
 <p>The <code>DocumentACP</code> trait (<a href="https://github.com/sourcenetwork/defradb.rs/blob/main/crates/engine/acp/src/dac.rs"><code>crates/engine/acp/src/dac.rs</code></a>) is the document-scope interface:
 register a document’s owner, check access, add and remove relationships. Implementations:</p>
 <ul>
-<li><strong>Zanzibar-backed local ACP</strong> (the default): tuples in the local store, evaluated by
-the engine above.</li>
-<li><strong>External ACP</strong> (Vera): decisions from an external chain, wrapped so the database
-still gates every read (next chapter).</li>
-<li>An in-memory variant for tests.</li>
+<li><strong>Zanzibar-backed local ACP</strong> (<code>ZanzibarDocumentACP</code>, <code>--document-acp-type local</code>):
+tuples in the local store, evaluated by the engine above. <code>defradb start</code> runs with
+<code>none</code>, no document ACP, unless told otherwise (<code>AcpDocumentType::None</code>).</li>
+<li><strong>External ACP</strong> (Vera): decisions from a Vera deployment, wrapped in
+<code>ExternalDocumentAcp</code> so the database still gates every read (<a href="#vera-external-policy-decisions">Vera</a>).</li>
+<li>An in-memory variant for tests (<code>LocalDocumentACP</code> over <code>MemoryAcpStore</code>).</li>
 </ul>
 <p>The contract every implementation honours:</p>
 <ul>
-<li><strong>Registration at create</strong>: the document’s owner relationship is written <em>in the
-create transaction</em>. Between the document’s rows and its owner tuple there is no
-commit boundary, hence no window where the document exists but is public.</li>
-<li><strong>Unregistration at delete</strong>, in the delete transaction.</li>
+<li><strong>Registration at create</strong>: a document created with an identity has its owner
+relationship written <em>in the create transaction</em>. Between the document’s rows and its
+owner tuple there is no commit boundary, hence no window where the document exists but
+is public. A document created without an identity is public
+(<code>go.acp.dac.ownership</code>).</li>
+<li><strong>Unregistration at delete</strong>, in the delete transaction, for the local ACP. Anyone the
+policy lets delete may delete, not only the owner (<code>go.acp.dac.relationship.deleter</code>).
+On Vera the delete archives the object instead (<a href="#replicated-documents">Vera</a>).
+Keeping a deleted document’s object under the local ACP too is proposed in
+<a href="https://github.com/sourcenetwork/defradb.rs/pull/3399">#3399</a>.</li>
 <li><strong>Exactly one owner</strong>: registering a document that has one fails with
 <code>DocumentAlreadyRegistered</code>; the <code>owner</code> relation itself can neither be added nor
 removed by sharing.</li>
@@ -1786,13 +2084,18 @@ arrival entry: anything that reveals a document’s data goes through the same c
 option), with a lifecycle: not configured -&gt; enabled -&gt; (optionally) temporarily
 disabled -&gt; purged. It gates administrative surface: collection and index management,
 backup, P2P configuration, lens, views, and every management HTTP route (the route
-permission map lives in <a href="https://github.com/sourcenetwork/defradb.rs/blob/main/crates/surfaces/http/src/route_permissions.rs"><code>crates/surfaces/http/src/route_permissions.rs</code></a>. Some 51 node
-permissions exist, all admin-only (<code>owner + admin</code>).</p>
+permission map lives in <a href="https://github.com/sourcenetwork/defradb.rs/blob/main/crates/surfaces/http/src/route_permissions.rs"><code>crates/surfaces/http/src/route_permissions.rs</code></a>). 51 node
+permissions exist (<code>NodePermission::all</code>), each held by the owner and every admin and
+grantable on its own (<code>this + owner + admin</code>, <code>crates/engine/acp/src/nac/policy.rs</code>). The
+node’s own identity passes every check.</p>
 <p>Two properties worth knowing:</p>
 <ul>
-<li><strong>While temporarily disabled, all writes are blocked</strong> (including admin changes):
-a disabled NAC that still accepted admin writes would let an attacker re-enable it
-with themselves as admin.</li>
+<li><strong>While temporarily disabled, nothing is gated but NAC itself is frozen</strong>: every node
+operation is allowed, as when NAC is not configured, but adding or removing NAC
+relationships is refused, even for the node’s own identity (<code>operation requires ACP, but ACP not available</code>, <code>go.acp.nac.relationship.add</code>, <code>go.acp.nac.relationship.delete</code>),
+and re-enabling still needs <code>re-enable-nac</code> (<code>go.acp.nac.lifecycle.disable</code>,
+<code>go.acp.nac.lifecycle.re-enable</code>). A disabled NAC that still accepted relationship
+changes would let anyone make themselves admin before it is re-enabled.</li>
 <li><strong><code>bypass-dac</code></strong>: a privilege on the NAC object that lets an authenticated identity
 skip per-document DAC checks (service accounts, indexers). It is checked first on
 every read path, and it exists only when NAC is enabled.</li>
@@ -1854,8 +2157,8 @@ replayed identically for later attempts. Failures of the provider fail closed
 <h3 id="owed-relationship-changes"><a class="header" href="#owed-relationship-changes">Owed relationship changes</a></h3>
 <p>The same bridge carries a relationship change made inside a transaction
 (<code>acp::outbox</code>). The in-transaction relationship call (<code>relationship_in_txn</code>, behind
-<code>Node::add_dac_actor_relationship_change_for_in_txn</code>, its delete counterpart and
-<code>Node::change_dac_actor_relationship_as</code>) does not refuse on an external provider: it
+<code>TxnNode::acting_for(actor).add_dac_actor_relationship</code>, its delete counterpart and
+<code>TxnNode::change_dac_actor_relationship</code>) does not refuse on an external provider: it
 <em>stages</em> the change, a record written in the transaction that commits or rolls back with
 its rows, and the provider is sent the change after the commit.</p>
 <p>The node’s HTTP relationship routes (<code>POST</code> and <code>DELETE /api/v0/acp/document/relationship</code>,
@@ -1936,8 +2239,8 @@ document during an outage.</li>
 </li>
 <li>
 <p><strong>Subjects the provider cannot be sent.</strong> A change whose subject is of a kind the
-provider cannot take (a userset or cross-object subject on the Cosmos provider, a typed
-wildcard on either) fails with <code>UnsupportedSubject</code> and records nothing. It could never
+provider cannot take (a userset or cross-object subject on a provider that takes none, a typed
+wildcard on any) fails with <code>UnsupportedSubject</code> and records nothing. It could never
 be submitted, and a delete of it would deny for ever.</p>
 </li>
 <li>
@@ -2001,7 +2304,7 @@ parked for a refusal of its own. Every refusal is published on the event bus as
 <code>acp-owed-change-refused</code>, with the change, the provider’s words and whether it stays
 parked. A change the provider cannot take at all is removed and counted in
 <code>discarded</code>, and is not published: the provider was asked nothing. A provider
-without a journal (Cosmos, a host’s own) is sent each change on its own with no
+without a journal (a host’s own) is sent each change on its own with no
 mark, as below. A change a node finds marked once it runs on such a provider has its
 mark cleared and is sent again: no journal is left to ask about its request, and it
 can take effect twice.</p>
@@ -2039,8 +2342,7 @@ submission cannot take effect after a later change of the same tuple: the node s
 the later change only after the earlier one, and both providers take one signer’s
 requests in order. vera.rs keeps one journaled request per worker and prepares the
 next only once that one has a verified receipt, so while the earlier submission is in
-flight nothing else is sent; Cosmos orders one signer’s transactions by account
-sequence. A provider supplied by a host has to give the same guarantee
+flight nothing else is sent. A provider supplied by a host has to give the same guarantee
 (<code>DocumentACP::submit_owed_change</code>). Two nodes that change one relationship through
 different workers are ordered by the provider alone, as they are for changes made
 outside a transaction.</p>
@@ -2179,8 +2481,8 @@ never does, and one the read did not see only denies more.</p>
 </li>
 </ul>
 <h3 id="verified-writes-on-an-external-provider"><a class="header" href="#verified-writes-on-an-external-provider">Verified writes on an external provider</a></h3>
-<p>A verified write (<code>Node::execute_verified_create_in_txn</code>,
-<code>Node::execute_verified_mutation_in_txn</code>) is one create, update or delete an embedder has
+<p>A verified write (<code>TxnNode::execute_verified_create</code>,
+<code>TxnNode::execute_verified_mutation</code>) is one create, update or delete an embedder has
 checked against its signer’s signature, run in a transaction the node owns. On a local
 ACP its authority is <em>bound</em>: decided inside the transaction and validated at the
 commit. An external provider cannot be bound that way. There its authority counts as
@@ -2239,7 +2541,8 @@ is younger than the light client’s freshness limit
 (<code>acp_light_client::FreshnessPolicy::default().max_age</code>, 30 seconds, with 15 seconds
 of allowed clock skew; set in <code>VeraRsProvider::connect</code>). It is never a local guess:
 the read path, the replicated-merge path and this one ask the same
-<code>VeraDocumentACP::check_doc_access</code>, and the node’s access cache is off for vera.rs
+<code>VeraDocumentACP::check_doc_access</code>, which keeps no decision cache of its own: only
+a decision read at a verified state is reused, keyed by that state
 (<code>DocumentACP::proves_decisions</code>). A provider that cannot be reached, or whose newest
 verified revision is older than that limit, gives no decision and the write is
 refused: it fails closed.</li>
@@ -2247,8 +2550,8 @@ refused: it fails closed.</li>
 <p>A user without the permission, a reader who may read but not update, and a revoked
 writer are refused, and nothing is written; the refusal is the one an ordinary update or
 delete gets (the document is not found, or not authorized), or the provider’s
-unavailability, not <code>WRITE_AUTHORITY_UNAVAILABLE</code>. On the Cosmos provider, which proves no
-decisions and keeps an access cache, <code>None</code> still needs a key the node holds.</p>
+unavailability, not <code>WRITE_AUTHORITY_UNAVAILABLE</code>. On a provider that proves no
+decisions, <code>None</code> still needs a key the node holds.</p>
 <p><strong>Freshness and revocations.</strong> The guarantee is the permission at the proof’s revision,
 not at the moment of admission. A decision is read at the light client’s newest verified
 revision and kept, for the same request and for later ones, under that revision’s state
@@ -2262,8 +2565,8 @@ write that was admitted commits. That is the rule, not a race.</p>
 of its call: <code>RequestContext::with_bearer</code> for a plain delegation, or
 <code>RequestContext::with_request_delegation</code> for one bound to that one change. A
 request-bound delegation covers one command, so a create and a grant beside it need two.</p>
-<p>A provider that gives the node nothing to check a delegation against (the Cosmos
-provider, which is passed its caller’s token as it is) admits a verified write with a key
+<p>A provider that gives the node nothing to check a delegation against (a host’s own,
+which is passed its caller’s token as it is) admits a verified write with a key
 the node holds and with nothing else: <code>Delegation(token)</code> is refused there.</p>
 <p>What is recorded. The staged relationship change keeps its token in its record and is
 submitted with it. The owed registration keeps its authority in its record too
@@ -2274,17 +2577,18 @@ sends nothing.</p>
 <h3 id="what-is-owed-after-the-commit"><a class="header" href="#what-is-owed-after-the-commit">What is owed after the commit</a></h3>
 <p>A commit on an external provider returns before the provider holds what the transaction
 owes it, and stands whatever the submission comes to. Four node calls say what it came
-to and act on it. Each takes the context of an authenticated caller.</p>
+to and act on it. Each runs as the caller its scope names (<code>Node::with_identity</code>), and
+the unscoped <code>Node</code> calls it as the node’s principal.</p>
 <div class="table-wrapper">
 <table>
 <thead>
 <tr><th>Call</th><th>What it does</th><th>Who may call</th></tr>
 </thead>
 <tbody>
-<tr><td><code>Node::owed_acp_as(context, actor)</code></td><td>lists what <code>actor</code> owes: the registrations of documents it created and the changes it staged</td><td><code>actor</code>, and the node’s principal (<code>Node::node_context</code>)</td></tr>
-<tr><td><code>Node::await_owed_acp_as(context, handle, deadline)</code></td><td>waits until what one committed transaction owes is settled or has come to rest, and says which</td><td>anyone authenticated; the node’s principal waits for every entry of the transaction, an actor for its own, and another actor’s entries neither show in its wait nor keep it</td></tr>
-<tr><td><code>Node::reauthorize_owed_acp_as(context, entry, credential)</code></td><td>records a fresh credential with one owed registration or change and submits it</td><td>the entry’s actor, and the node’s principal</td></tr>
-<tr><td><code>Node::abandon_owed_acp_change_as(context, seq)</code></td><td>deletes the record of a change the provider refused</td><td>the actor that staged it, and nobody else; the node’s principal for the changes it staged itself</td></tr>
+<tr><td><code>ScopedNode::owed_acp(actor)</code></td><td>lists what <code>actor</code> owes: the registrations of documents it created and the changes it staged</td><td><code>actor</code>, and the node’s principal (the unscoped <code>Node</code>)</td></tr>
+<tr><td><code>ScopedNode::await_owed_acp(txn, deadline)</code></td><td>waits until what one committed transaction owes is settled or has come to rest, and says which</td><td>anyone authenticated; the node’s principal waits for every entry of the transaction, an actor for its own, and another actor’s entries neither show in its wait nor keep it</td></tr>
+<tr><td><code>ScopedNode::reauthorize_owed_acp(entry, credential)</code></td><td>records a fresh credential with one owed registration or change and submits it</td><td>the entry’s actor, and the node’s principal</td></tr>
+<tr><td><code>ScopedNode::abandon_owed_acp_change(seq)</code></td><td>deletes the record of a change the provider refused</td><td>the actor that staged it, and nobody else; the node’s principal for the changes it staged itself</td></tr>
 </tbody>
 </table>
 </div>
@@ -2357,7 +2661,7 @@ the provider refused it once more, staged when the provider could not be reached
 <code>Discarded(entry)</code> when its record was deleted without the provider holding it.</p>
 <p>Every fresh credential is checked as a verified write’s is, whatever write the entry
 came from: it will be used when no request is there to vouch for it. A provider that
-gives the node nothing to check a delegation against (the Cosmos provider) therefore
+gives the node nothing to check a delegation against (a host’s own) therefore
 takes no delegation here. An entry there is sent again with a key the node holds
 (<code>SignerCredential::None</code>), or by a later request that itself carries the actor’s
 bearer.</p>
@@ -2420,7 +2724,7 @@ is presented by no request:</p>
 <li>a create whose request carries no bearer for its creator, by a creator whose key
 the node does not hold, commits, sends nothing at its commit and records no
 authority. Its registration is <code>awaiting_authority</code> in the report and takes a
-credential through <code>reauthorize_owed_acp_as</code>, or settles when a later request
+credential through <code>reauthorize_owed_acp</code>, or settles when a later request
 carries the creator’s bearer;</li>
 <li>no later submission finds one either: not the pass at start, not the settlement of
 an owed change, not a wait, and not another request that touches the document;</li>
@@ -2477,26 +2781,66 @@ guarantee: if anything it rested on changed, the commit loses, exactly like a da
 race. That symmetry is the entire trick, and the TLA+ models for ACP soundness and
 the deferred-ACP overlay pin it.</p>
 </blockquote>
+<h2 id="gated-document-creation"><a class="header" href="#gated-document-creation">Gated document creation</a></h2>
+<p>A resource can restrict who adds documents to its collection with a
+<code>collection</code> section. Here a book may be created only by someone who may
+<code>publish</code> for the book’s author:</p>
+<pre><code class="language-yaml">- name: book
+  permissions:
+    - name: read
+      expr: author-&gt;read
+  relations:
+    - name: author
+      types: [author]
+  collection:
+    create: author-&gt;publish
+</code></pre>
+<p>The collection binds the relation to an immutable relation field. Only a
+governed collection may bind one; the related collection uses the same policy.</p>
+<pre><code class="language-graphql">type Book @governed(root: "library") @policy(id: "POLICY_ID", resource: "book") {
+  title: String
+  author: Author @immutable @policy(relation: "author")
+}
+</code></pre>
+<p>At create the node derives <code>book:&lt;docID&gt;#author@author:&lt;_authorID&gt;</code> from the
+bound field and registers the document with it. Vera checks <code>create</code> over the
+stored relationships plus the derived ones and stores the owner and the derived
+relationships in one execution. The local engine accepts the section and gates
+nothing with it. Under Vera a create without an identity in a gated collection
+is refused before anything is written. The registration runs after the commit:
+until Vera holds it the document is hidden from everyone, and a registration Vera
+refuses is final, its document stays unregistered and hidden, its creator
+included. After creation the bound relation is discretionary: the owner may
+change it through the relationship API like any other.</p>
+<p>A receiver sharing the creator’s Vera deployment waits for the object’s
+registration. A replicated genesis is registered with the relationships derived
+from its merged fields.</p>
+<p>An embedder with changing device membership can implement
+<code>ReplicaOwnership::allows_foreign_registration</code> to query the provider before
+registering or adopting a replica. For a known local signer or an unavailable
+membership lookup, the receiving node waits for ordinary registration and
+read access. A lookup failure never queues a registration or creator grant.</p>
+<p>For an account-owned group, <code>DocumentACP::replica_group_member</code> verifies
+the active owner and the account’s direct grants at the same certified state.
+The receiver must itself hold a grant. Only then can an absent signer grant
+identify a nonmember. A missing group, wrong owner, receiver revocation, or
+unsettled local membership change leaves classification unavailable.</p>
 <div style="break-before: page; page-break-before: always;"></div>
 <h1 id="vera-external-policy-decisions"><a class="header" href="#vera-external-policy-decisions">Vera: external policy decisions</a></h1>
-<p>Vera moves authorization off-node: an external chain (CometBFT or a native
-commonware-based chain) holds the policies and tuples, evaluates checks, and proofs
-flow back to the database.</p>
+<p>Vera moves authorization off-node: a Vera deployment (the native vera.rs chain, on
+commonware consensus) holds the policies and tuples, evaluates checks, and proofs flow
+back to the database.</p>
 <h2 id="what-it-is"><a class="header" href="#what-it-is">What it is</a></h2>
 <p><code>crates/engine/vera</code> defines the <code>VeraProvider</code> interface: create policies, register and
-archive objects, set and delete relationships, check access. Two implementations:</p>
-<ul>
-<li><strong>CosmosProvider</strong>: a Cosmos-SDK chain over LCD/gRPC, transactions broadcast to it,
-and a WebSocket subscriber for cache invalidation.</li>
-<li><strong>VeraRsProvider</strong>: the native vera.rs chain (commonware consensus), commands signed
+archive objects, set and delete relationships, check access. Its implementation is
+<strong>VeraRsProvider</strong>: the native vera.rs chain (commonware consensus), commands signed
 and submitted through a worker, and the chain state verified by a light client
-(trusted consensus key, height tracking).</li>
-</ul>
+(trusted consensus key, height tracking). A host can supply a provider of its own.</p>
 <p><strong>Policy IDs.</strong> vera.rs names a policy by its definition, its creator and a 32-byte
 nonce the creator picks: <code>SHA-256("acp/policy-id/v2" || policy hash || nonce || u64be(len(creator)) || creator)</code>. One definition by two creators gets two IDs, and one
 creator gets a new ID for each nonce. The node’s actor is the creator, so a nonce from a
 caller that is not that actor is refused: its ID would come from the actor’s DID. A caller that
-supplies the nonce (<code>Node::add_dac_policy_with_nonce_as</code>, <code>?nonce=&lt;64 hex&gt;</code> on
+supplies the nonce (<code>ScopedNode::add_dac_policy(policy, Some(nonce))</code>, <code>?nonce=&lt;64 hex&gt;</code> on
 <code>POST /api/v0/acp/document/policy</code>, <code>defradb client acp document policy add --nonce</code>)
 knows the ID before the policy exists (<code>vera::vera_rs::predict_policy_id</code>,
 <code>VeraRsProvider::predict_policy_id</code>), and a create sent again with the same nonce
@@ -2506,14 +2850,14 @@ owner and nonce are the ones asked for. Without a nonce the provider draws one f
 the operating system for each request, once, so its own sends again reuse it, but a
 caller that repeats the request makes a second policy. A local ACP numbers its
 policies as Go’s does and refuses a nonce; vera.rs refuses a counter
-(<code>add_dac_policy_with_counter_as</code>). An embedded deployment is seeded with
+(<code>add_dac_policy_with_counter</code>). An embedded deployment is seeded with
 <code>EmbeddedVeraPolicy { definition, nonce, creator }</code>; <code>EmbeddedVeraPolicy::id</code> gives the
-ID, which any node of the deployment reads (<code>get_dac_policy_as</code>) and the creator’s own
+ID, which any node of the deployment reads (<code>get_dac_policy</code>) and the creator’s own
 node adopts by creating the definition under the seed’s nonce. A collection names its
 policy’s ID, so deployments that replicate one collection to each other seed the policy
 under one creator and one nonce. Modeled by
 <code>proofs/tla/VeraPolicyCreate.tla</code> and <code>DacPolicyAdd.tla</code>.</p>
-<p>Both are wrapped as a <code>DocumentACP</code> and installed as the node’s document ACP. Because
+<p>The provider is wrapped as a <code>DocumentACP</code> and installed as the node’s document ACP. Because
 the provider cannot join local transactions, the node wraps it in the external-ACP
 adapter: owed registrations, gated reads until confirmation, fail-closed
 <code>Unavailable</code> (the previous chapter’s shape).</p>
@@ -2559,12 +2903,9 @@ repeated <code>SetRelationship</code> or <code>DeleteRelationship</code> succeed
 submitted again after a crash settles, unless the acting DID lost its authority in
 between (then it is parked as refused) or another manager changed the relationship in
 between (then it is applied again).</li>
-<li><strong>The Cosmos provider.</strong> A broadcast that timed out or failed in transport leaves the
-change staged. A transaction the node could not key or sign is the node’s own error
-and counts for nothing. Any other failed transaction is an answer the provider does
-not classify: the change stays staged, the pass goes on, and five such answers park it
-as refused. It takes no userset or cross-object subject, so such a change is refused
-at staging.</li>
+<li><strong>A host’s own provider</strong> that classifies no refusal. A call that failed leaves the
+change staged: the pass goes on, and five such answers park it as refused. One that
+takes no userset or cross-object subject has such a change refused at staging.</li>
 </ul>
 <h2 id="acting-for-a-signer-delegations-and-the-one-request-form"><a class="header" href="#acting-for-a-signer-delegations-and-the-one-request-form">Acting for a signer: delegations and the one-request form</a></h2>
 <p>vera.rs takes a policy command from a node’s worker only under the authority of the
@@ -2632,9 +2973,9 @@ provider that is not vera.rs reports none.</p>
 <li><strong>Taken</strong> beside a verified write
 (<a href="#verified-writes-on-an-external-provider">Verified writes on an external provider</a>),
 as <code>SignerCredential::RequestBound</code> for the registration a create owes, in the
-context of a relationship call (<code>RequestContext::with_request_delegation</code>) for that one
+scope of a relationship call (<code>ScopedNode::with_request_delegation</code>) for that one
 change, and as the fresh credential of one owed registration or change
-(<code>Node::reauthorize_owed_acp_as</code>), whose command it must name.</li>
+(<code>ScopedNode::reauthorize_owed_acp</code>), whose command it must name.</li>
 <li><strong>Not taken</strong> as a caller’s credential. <code>caller_of_delegation</code> refuses it, so an HTTP
 request that presents one is not authenticated. Presented as a plain bearer it admits
 no verified write and stages no change.</li>
@@ -2645,6 +2986,23 @@ sent: one that expired since the write sends nothing.</li>
 </ul>
 <p>A command made as the write’s signer is signed by the node’s worker; the token is the
 signer’s authority for it, and the chain records the signer, not the node, as owner.</p>
+<h3 id="a-callers-delegation-over-http"><a class="header" href="#a-callers-delegation-over-http">A caller’s delegation over HTTP</a></h3>
+<p>An in-process node and a <code>defradb start</code> server with <code>--document-acp-type vera</code> or
+<code>vera-embedded</code> take the same form: <code>Authorization: Bearer &lt;delegation&gt;</code>, the compact JWS
+<code>caller_delegation</code> returns (header <code>typ</code> <code>vera-delegation-v1+jwt</code>), with the worker and
+deployment from <code>delegation</code> in <code>GET /api/v0/acp/status</code>. A bearer whose header names
+that type is verified by the node’s provider as a delegation and never read as an
+identity token: its signature against its issuer, its size (at most 16 KiB), the plain
+<code>acp:policy</code> scope with no request or relay claim, the worker and deployment, and its
+validity interval at the provider’s time. One that fails any check is refused with 403
+<code>Token verification failed: …</code> before the request runs. One that passes authenticates
+the request as its issuer, and the node submits that caller’s registrations and
+relationship changes under it. A request carries one bearer, so the delegation cannot
+stand beside an identity token for another DID; the node also submits a delegation only
+for the actor that signed it.</p>
+<p>A caller that presents only a DefraDB identity token, on a node that holds no key for
+it, gets its document created but not registered: the registration is owed, and the
+node logs <code>no authority to submit ACP changes as &lt;DID&gt;: the node holds no key for it and the request carries no delegation</code>.</p>
 <h2 id="replicated-documents"><a class="header" href="#replicated-documents">Replicated documents</a></h2>
 <p>A replicated change merges on a node only if its verified signer holds the permission
 on that node’s provider when it merges: <code>delete</code> for a deletion, <code>update</code> otherwise.
@@ -2704,6 +3062,14 @@ delete never unregisters, and a local delete leaves a registration that is still
 in place, so it lands. Otherwise the delete and the changes before it would wait for
 ever on every node that waits for the provider to hold the document. A document whose
 creator lost its last grant stays registered and refuses that creator.</p>
+<p>On vera.rs a local delete archives the object instead, in the delete’s transaction
+(<code>defra.acp.vera_delete_archive</code>, <code>proofs/tla/ArchiveOnDelete.tla</code>). Anyone the
+policy lets delete may delete; the archive is always made as the document’s owner,
+signed with the owner’s authority when the node holds it (a key for the owner’s DID,
+or the owner’s own delegation when the owner deletes) and otherwise parked until the
+owner hands in a credential. From the commit until the archive settles the document
+is denied to everyone; only an owner that deleted it itself still reads its commit
+history.</p>
 <p><strong>Parked refusals.</strong> Under a remote provider, a signed change whose signer the
 provider refuses is parked by its document, because a later grant can change the
 answer. A change whose history holds a parked one is parked with it: it cannot merge
@@ -2738,8 +3104,8 @@ provides. Vera is opt-in: without it, local Zanzibar ACP is the whole story.</p>
 <h2 id="the-performance-shape"><a class="header" href="#the-performance-shape">The performance shape</a></h2>
 <p>External decisions are remote inputs, so they follow the doctrine’s remote-input rules:
 resolved at the edge, never inside a retried closure, memoized by request bytes across
-attempts, single-flight, batched, cached (access-decision and policy caches with the
-circuit breaker and tuning knobs in <code>crates/engine/vera/src/</code>), with staleness documented and
+attempts, single-flight, batched, cached (decisions keyed by the verified state they were read at, with the
+tuning knobs in <code>crates/engine/vera/src/</code>), with staleness documented and
 a persisted-decision path for signers to verify via the light client.</p>
 <blockquote>
 <p><strong>Why fail closed.</strong> An external decider that times out is not “probably fine”: it is
@@ -2905,8 +3271,7 @@ handed an <code>Edge</code> at construction. Nothing finds a runtime ambiently: 
 <code>OnPool</code> layer, document-named paths to the document’s worker
 (<a href="https://github.com/sourcenetwork/defradb.rs/blob/main/crates/surfaces/http/src/pool_layer.rs"><code>crates/surfaces/http/src/pool_layer.rs</code></a>); transaction routes, SSE and subscriptions stay on
 the edge (they are streams, not database work).</li>
-<li><strong>P2P</strong>: the iroh endpoint task (all protocols muxed over one ALPN), or the libp2p
-swarm where that transport is used.</li>
+<li><strong>P2P</strong>: the pinc endpoint task (all protocols muxed over one connection per peer).</li>
 <li><strong>Remote input services</strong>: the KMS pubsub transport, Vera clients, the embeddings
 client: single-flight, batching, byte-bounded caches.</li>
 <li><strong>pg-compat</strong> (the Postgres wire server) and telemetry export.</li>
@@ -2974,50 +3339,82 @@ count.</p>
 </blockquote>
 <div style="break-before: page; page-break-before: always;"></div>
 <h1 id="replication"><a class="header" href="#replication">Replication</a></h1>
-<p>Documents replicate as blocks, over two transport stacks behind one sync model. This
+<p>Documents replicate as blocks, over pinc. This
 part covers the transports, the push/pull mechanisms, and the discovery and admission
 machinery around them.</p>
 <ul>
-<li><a href="#transports-and-the-peer">Transports and the peer</a>: iroh/QUIC and libp2p, the endpoint task,
+<li><a href="#transports-and-the-peer">Transports and the peer</a>: pinc, the endpoint task, hubs and topics,
 the peer identity.</li>
 <li><a href="#push-and-pull">Push and pull</a>: PushLog gossip, doc sync, DAG fetching, CAR transfer,
 and how merges run on the pool.</li>
-<li><a href="#providers-admission-budgets">Providers, admission, budgets</a>: signed service records, allowlists,
+<li><a href="#providers-admission-budgets">Providers, admission, budgets</a>: peer records and exchange, allowlists,
 inbound budgets, backpressure.</li>
 </ul>
 <div style="break-before: page; page-break-before: always;"></div>
 <h1 id="transports-and-the-peer"><a class="header" href="#transports-and-the-peer">Transports and the peer</a></h1>
-<p>defradb.rs speaks two P2P stacks, feature-gated in one crate (<code>crates/database/p2p</code>):</p>
+<p>defradb.rs speaks one P2P transport, <a href="https://github.com/sourcenetwork/pinc">pinc</a>, in
+its own crate (<code>crates/database/pinc</code>). The sync engine it drives lives in
+<code>crates/database/p2p</code>.</p>
 <ul>
-<li><strong>iroh (QUIC)</strong>: the default for <code>defra-node</code>, the CLI’s <code>defra start</code>, the embedded
-and FFI nodes, and the browser. One background task owns all iroh state and is
-commanded over a channel (<a href="https://github.com/sourcenetwork/defradb.rs/blob/main/crates/database/p2p/src/iroh/endpoint.rs"><code>crates/database/p2p/src/iroh/endpoint.rs</code></a>); every Defra protocol, including
-gossip, is multiplexed over a single ALPN (with a v1 fallback), so there is one
-connection per peer, not one per subsystem. An optional self-hosted relay server
-exists for NAT traversal.</li>
-<li><strong>libp2p</strong>: a full swarm (gossipsub, kad, identify, relay, QUIC) used where the
-libp2p ecosystem is the deployment requirement. The standalone <code>crates/building-blocks/bitswap</code>
-(wantlists, ledgers, peer task queue) serves block fetches on this path.</li>
+<li><strong>Direct connections (QUIC over UDP)</strong>: every Defra protocol, embedder stream
+protocols included, is a tagged stream on one connection per peer. One endpoint task
+owns all pinc state and is commanded over a bounded channel
+(<a href="https://github.com/sourcenetwork/defradb.rs/blob/main/crates/database/pinc/src/endpoint.rs"><code>crates/database/pinc/src/endpoint.rs</code></a>);
+it runs on one edge thread over a nuclei UDP socket.</li>
+<li><strong>Topics through hubs</strong>: gossip head hints and the KMS key exchange are published on
+topics that hubs carry to every node that joined them
+(<a href="https://github.com/sourcenetwork/defradb.rs/blob/main/crates/database/pinc/src/topics.rs"><code>crates/database/pinc/src/topics.rs</code></a>).
+A node names its hubs (<code>net.pinc_hubs</code>); <code>defradb hub</code> runs one. A node that names
+none syncs only over direct requests. A topic message is at most 64 KiB: a larger
+publish fails with <code>GossipTooLarge</code> before anything is sent, and the KMS splits its
+key requests so that each request and its reply fit (470 keys a request).</li>
+<li><strong>Relay through a hub</strong>: <code>defradb hub --relay</code> (off by default) also relays sessions
+between its members, so two nodes behind NATs reach each other by peer id alone,
+without knowing each other’s address, until a direct path works. It relays over UDP
+only: a node whose UDP is blocked is not reached.</li>
+<li><strong>Peer exchange</strong>: a node hands each new peer the peers it is connected to, so peers of
+a peer connect (<a href="https://github.com/sourcenetwork/defradb.rs/blob/main/crates/database/pinc/src/exchange.rs"><code>crates/database/pinc/src/exchange.rs</code></a>).</li>
 </ul>
-<p>Both stacks sit behind the same adapter surface, so the sync mechanisms, the read gate
-and the security model are shared. All P2P runs on the edge runtime
-(<a href="https://github.com/sourcenetwork/defradb.rs/blob/main/crates/entry-points/defra-node/src/p2p_runtime.rs"><code>crates/entry-points/defra-node/src/p2p_runtime.rs</code></a>).</p>
+<p>The adapter surface (<code>crates/surfaces/p2p-adapter</code>) wraps the peer for the CLI, the
+embedded node and the FFI. All P2P runs on the edge runtime
+(<a href="https://github.com/sourcenetwork/defradb.rs/blob/main/crates/entry-points/defra-node/src/pinc_runtime.rs"><code>crates/entry-points/defra-node/src/pinc_runtime.rs</code></a>).
+The browser client runs no P2P.</p>
+<h2 id="binding-and-addresses"><a class="header" href="#binding-and-addresses">Binding and addresses</a></h2>
+<p><code>defradb start</code> binds <code>net.pinc_bind_addr</code>, <code>127.0.0.1</code> when unset, on
+<code>net.pinc_bind_port</code> (a port the OS picks when unset). Bound where other hosts can
+reach it with an empty <code>net.pinc_allowed_peers</code>, it logs a warning: any peer may
+connect. An embedder (<code>defra-node</code>, the FFI) that names no bind binds <code>127.0.0.1</code> on a
+port the OS picks too; it names <code>0.0.0.0:&lt;port&gt;</code> to listen on every interface.</p>
+<p>A node bound on a wildcard address lists one address per interface, never loopback or
+IPv6 link-local. The addresses in <code>net.pinc_public_addrs</code> (<code>--pinc-public-addrs</code>; for a
+hub, <code>--public-addr</code>), such as a public address in front of a NAT, are listed first.
+A hub on a wildcard bind with no address to list fails to start.</p>
+<p>A block sync (a CAR fetch) waits <code>block_sync_timeout</code> (30 s by default; the FFI’s
+<code>p2p_block_sync_timeout_ms</code>) for a provider’s blocks.</p>
+<p>An embedder stream protocol’s handler is dropped at its deadline and its stream reset
+with code 7, even when its last write is blocked on an opener that stopped reading.
+A handler that returns stops the stream with code 8 instead: an opener’s finish holds
+on code 8 and fails on code 7, so an upload the deadline cut does not read as delivered.
+An open refused as busy writes nothing, so a retried open runs its handler once.</p>
+<p>A handler runs on the endpoint’s thread, the one thread that carries every connection
+of the node. It must yield: database work goes through the node’s request path
+(<code>Node::execute_request</code>), and CPU-heavy or blocking work goes to a worker, never
+inline, or every connection and keepalive of the node waits on it.</p>
 <h2 id="peer-identity"><a class="header" href="#peer-identity">Peer identity</a></h2>
-<p>A node has one peer key (Ed25519, from the keyring: name <code>peer-key</code>), shared across
-transports; a node that predates the shared key keeps its existing identity. On iroh,
-the QUIC layer already authenticates the connection; on top of it, an optional Defra
-identity challenge binds the peer’s Defra DID to the connection
-(<a href="https://github.com/sourcenetwork/defradb.rs/blob/main/crates/database/p2p/src/peer_identity.rs"><code>crates/database/p2p/src/peer_identity.rs</code></a>).</p>
+<p>A node has one peer key (Ed25519, from the keyring: name <code>peer-key</code>); its seed is the
+pinc identity, and a peer is addressed as <code>&lt;peer id&gt;@&lt;udp address&gt;</code>. The QUIC layer
+authenticates the connection; on top of it, an optional Defra identity challenge binds
+the peer’s Defra DID to the connection. An FFI node keeps its peer key in its store, so
+a node reopened on the same store keeps its peer id.</p>
 <h2 id="the-read-gate"><a class="header" href="#the-read-gate">The read gate</a></h2>
 <p>Replication carries data across a trust boundary, and gated access applies the same
 ACP read rules as a local query before a block is served
-(<a href="https://github.com/sourcenetwork/defradb.rs/blob/main/crates/database/p2p/src/bitswap/read_gate.rs"><code>crates/database/p2p/src/bitswap/read_gate.rs</code></a>, <a href="https://github.com/sourcenetwork/defradb.rs/blob/main/crates/database/db/src/block/verify.rs"><code>crates/database/db/src/block/verify.rs</code></a>). Two
-deployment choices deliberately bypass the gate: an open Bitswap access mode serves
-without ACP checks, and a replicator registered for a collection without filters
-receives it; a filtered replicator’s access is checked against its filters. A peer
-with a connection is not a peer with permission where the gate applies:
-document-level ACP remains the authoritative boundary, and replicated blocks are
-checked (CID integrity, attached signatures) before merge.</p>
+(<a href="https://github.com/sourcenetwork/defradb.rs/blob/main/crates/surfaces/p2p-adapter/src/read_gate.rs"><code>crates/surfaces/p2p-adapter/src/read_gate.rs</code></a>, <a href="https://github.com/sourcenetwork/defradb.rs/blob/main/crates/database/db/src/block/verify.rs"><code>crates/database/db/src/block/verify.rs</code></a>). A
+replicator registered for a collection without filters receives it; a filtered
+replicator’s access is checked against its filters. A peer with a connection is not a
+peer with permission where the gate applies: document-level ACP remains the
+authoritative boundary, and replicated blocks are checked (CID integrity, attached
+signatures) before merge.</p>
 <blockquote>
 <p><strong>Why one endpoint task.</strong> A shared socket must have one owner. Endpoint state
 scattered across tasks (each subsystem dialing its own connections) produces
@@ -3042,11 +3439,11 @@ transaction reports success, and a persisted retry sweep (every 2 s) drains what
 network missed.</p>
 <h2 id="pull-doc-sync-and-dag-fetch"><a class="header" href="#pull-doc-sync-and-dag-fetch">Pull: doc sync and DAG fetch</a></h2>
 <ul>
-<li><strong>Doc sync</strong>: a request for specific documents’ current heads and bodies over
-pubsub-RPC (bounded: at most 1000 IDs per request by default), served by the peer’s
-read-gated fetch handlers.</li>
+<li><strong>Doc sync</strong>: a request for specific documents’ current heads and bodies, sent to
+each connected peer (bounded: at most 1000 IDs per request by default), served by the
+peer’s read-gated fetch handlers.</li>
 <li><strong>DAG sync</strong>: given a head, fetch the missing blocks: store what arrived, extract
-links, ask for what is missing (bitswap on libp2p; iroh streams with the same shape).
+links, ask for what is missing (over pinc streams).
 Pending, partial DAGs live in a persisted pending store; a DAG whose root cannot
 eventually be resolved is quarantined (deterministic forensics, the
 <code>PendingDagQuarantined</code> event).</li>
@@ -3071,25 +3468,22 @@ convergence models in <code>proofs/</code>).</p>
 </blockquote>
 <div style="break-before: page; page-break-before: always;"></div>
 <h1 id="providers-admission-budgets"><a class="header" href="#providers-admission-budgets">Providers, admission, budgets</a></h1>
-<h2 id="provider-discovery-signed-service-records"><a class="header" href="#provider-discovery-signed-service-records">Provider discovery: signed service records</a></h2>
-<p>How do peers find who has what? Nodes publish <strong>service records</strong>: a signed, expiring
-statement of what this node offers (collections with roles Replica/Archive/Reader,
-replicator service, searchable-encryption query service, KMS, relay, custom roles),
-published via pkarr, served on query streams, and announced on a discovery topic
-(<code>crates/database/p2p/src/iroh/records/</code>). Readers keep the newest valid record per node in a
-book and pick fetch candidates and gossip neighbours from it. Record freshness,
-fan-in of replies, and the alternate-slot rule for the best provider are modelled:
-the provider record family has TLA+ and Lean proofs (see
-<a href="#verification-1">Verification</a>).</p>
+<h2 id="provider-discovery-peer-records-and-peer-exchange"><a class="header" href="#provider-discovery-peer-records-and-peer-exchange">Provider discovery: peer records and peer exchange</a></h2>
+<p>How do peers find each other? Each node signs a record of the addresses it can be
+dialed at and hands it to every peer it connects to, so a peer can later dial it by id;
+a connected node also hands each new peer the peers it holds (peer exchange,
+<a href="https://github.com/sourcenetwork/defradb.rs/blob/main/crates/database/pinc/src/exchange.rs"><code>crates/database/pinc/src/exchange.rs</code></a>).
+Fetch candidates for a DAG come from the peers that announced its heads and from the
+provider ranking in the sync engine.</p>
 <h2 id="admission-who-may-connect"><a class="header" href="#admission-who-may-connect">Admission: who may connect</a></h2>
 <ul>
-<li><strong>Allowlists</strong> (<a href="https://github.com/sourcenetwork/defradb.rs/blob/main/crates/database/p2p/src/iroh/endpoint_config.rs"><code>crates/database/p2p/src/iroh/endpoint_config.rs</code></a>): <code>AcceptAll</code> (default) or an explicit
-endpoint set, mutable at runtime. Removing from the allowlist stops <em>new</em> admissions;
+<li><strong>Allowlists</strong> (<a href="https://github.com/sourcenetwork/defradb.rs/blob/main/crates/database/pinc/src/admission.rs"><code>crates/database/pinc/src/admission.rs</code></a>): <code>AcceptAll</code> (default) or an explicit
+peer set, mutable at runtime. Removing from the allowlist stops <em>new</em> admissions;
 <strong><code>PeerAdmission::revoke</code></strong> is the operation that actually bars a peer, and the
 admission authority makes revoke -&gt; re-admit a lockstep state machine so a revoked
 peer cannot slip back in through a stale allowlist update.</li>
 <li><strong>Peer identity challenges</strong> (optional): bind the Defra identity to the connection.</li>
-<li><strong>Inbound budgets</strong> (<a href="https://github.com/sourcenetwork/defradb.rs/blob/main/crates/database/p2p/src/iroh/inbound_budget.rs"><code>crates/database/p2p/src/iroh/inbound_budget.rs</code></a>): concurrent inbound streams are
+<li><strong>Inbound budgets</strong> (<a href="https://github.com/sourcenetwork/defradb.rs/blob/main/crates/database/pinc/src/inbound_budget.rs"><code>crates/database/pinc/src/inbound_budget.rs</code></a>): concurrent inbound streams are
 bounded; excess is refused, not queued unboundedly.</li>
 </ul>
 <h2 id="trust-and-capability-on-the-sync-path"><a class="header" href="#trust-and-capability-on-the-sync-path">Trust and capability on the sync path</a></h2>
@@ -3102,7 +3496,7 @@ pushes), with its own revocation, modelled in <a href="https://github.com/source
 <h2 id="budgets-end-to-end"><a class="header" href="#budgets-end-to-end">Budgets, end to end</a></h2>
 <p>Backpressure is a property of the whole path, not a per-queue setting: bounded push
 queues (items and bytes), per-peer rate limits, bounded concurrent fetches, CAR caps
-(10,000 blocks / 16 MiB), doc-sync request caps (1000 IDs), pooled and persisted
+(10,000 blocks / 60 MiB of block payload), doc-sync request caps (1000 IDs), pooled and persisted
 pending-DAG storage, and the retry sweep on a fixed interval. Overload at the network
 edge waits on a semaphore; overload inside the node surfaces as queue depth, never as
 unbounded memory.</p>
@@ -3189,6 +3583,141 @@ Capacity overflow sets <code>resync_required</code>, again visibly.</li>
 wants the invalidation signal. Forging a durable, gap-free stream of <em>arrivals</em> (as
 opposed to revisions) is the <a href="#the-arrival-journal">arrival journal</a>, which
 clients consume by cursor rather than subscription.</p>
+<h2 id="delivery-contract"><a class="header" href="#delivery-contract">Delivery contract</a></h2>
+<p>What each surface promises a consumer, answering the same seven questions for each.
+Every answer cites the test or model invariant that holds it; TBD marks a question
+with no evidence yet. Order is stated per collection only: each journal is per
+collection, and events carry no sequence number, so no surface offers a consumer a
+total order it can check across collections. The models are
+<a href="https://github.com/sourcenetwork/defradb.rs/blob/main/proofs/tla/ChangeDelivery.tla"><code>ChangeDelivery.tla</code></a>
+(publisher, journal and subscriber) and
+<a href="https://github.com/sourcenetwork/defradb.rs/blob/main/proofs/tla/EventOrder.tla"><code>EventOrder.tla</code></a>
+(the receipt-ordered dispatch).</p>
+<h3 id="the-supported-pattern"><a class="header" href="#the-supported-pattern">The supported pattern</a></h3>
+<p>Subscribe first, to document change notifications or to a GraphQL subscription of
+the collection with no <code>docID</code>, <code>docIDs</code> or <code>filter</code> argument (one with any of them wakes
+only for the documents it names or matches, so an update to another can wait unannounced). Then,
+once the subscription request has returned its stream (never concurrently with it),
+read <code>_documentUpdates</code> from the saved cursor up to <code>head</code>, and save the cursor with
+what the read produced. Read again on every wake-up and every loss signal (a set
+<code>resync_required</code>, an ended stream), subscribing again first when the stream ended.
+A read that fails with <code>update cursor is no longer available on this node: resync the collection and read after cursor &lt;oldest&gt;</code> is the third loss signal: a truncate without
+a filter dropped rows the reader had not read yet, so it resyncs the collection and
+saves <code>&lt;oldest&gt;</code> as its cursor (<code>defra.events.delivery.unavailable</code>).
+A subscriber that does this observes every committed update of the collection, local
+or merged, that it is allowed to see, exactly once and in commit order, with no rescan
+unless that third signal asks for one:
+<code>ChangeDelivery.tla</code> <code>INV_ExactlyOnce</code>, <code>INV_CommitOrder</code> and <code>EventuallyObserved</code>
+(GREEN <code>MC_ChangeDelivery_Green_Closing.cfg</code> and <code>MC_ChangeDelivery_Green_Coalescing.cfg</code>).
+Exactly once covers the journal reads and the saved cursor, not what a consumer does with
+a row: one that applies an update and stops before it saves the cursor reads that update
+again, so its effect and the cursor save must commit together, or the effect must be
+idempotent.
+In a collection with a <code>@policy</code>, a row is not shown when its document is deleted or
+purged, or when the reader may not read the document; the cursor moves past it
+anyway, so a row hidden when the reader reads past it is skipped for good, even if
+access is granted later (<code>defra.events.delivery.visibility</code>; <code>INV_HiddenNotShown</code>,
+<code>Red_GateOff</code>, <code>Red_HiddenStalls</code>). An update observed before its document was
+deleted stays observed. In a collection without a policy (other than a <code>@chunk</code> collection, whose rows follow their parent document’s access) every row is shown, a
+deleted document’s included.
+Reading before subscribing can miss an update for good (<code>Red_ReadBeforeSubscribe</code>).
+The raw event subscription is not a wake-up source for this pattern: its loss counter
+wakes nobody (<code>Red_CounterNoWake</code>).</p>
+<h3 id="event-bus-through-the-embedded-api-nodesubscribe"><a class="header" href="#event-bus-through-the-embedded-api-nodesubscribe">Event bus through the embedded API (<code>Node::subscribe</code>)</a></h3>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Question</th><th>Answer</th><th>Evidence</th></tr>
+</thead>
+<tbody>
+<tr><td>Delivery</td><td>At most once. A full buffer drops the event and adds one to the subscription’s dropped counter; the subscription stays open.</td><td><code>crates/foundation/events/tests/unit/channel_bus.rs</code> <code>ordinary_raw_subscription_remains_open_after_overflow</code></td></tr>
+<tr><td>Duplicates</td><td>TBD: whether one update’s <code>Update</code> event can go out twice (<code>is_retry</code>, a block merged again by a fresh handler).</td><td>none yet</td></tr>
+<tr><td>Order within a collection</td><td>Commit-receipt order, for local writes and P2P merges alike: both register their events as ordered post-commit callbacks (<code>register_ordered_events</code>), which go out in receipt order.</td><td><code>EventOrder.tla</code> <code>Ordered</code>, <code>INV_CommitOrder</code>; <code>crates/engine/storage/src/backends/regolith/event_order.rs</code> <code>a_later_receipt_waits_for_an_earlier_commit_still_in_flight</code>; <code>event_order.rs</code> <code>reversed_concurrent_receipts_dispatch_in_seq_order</code></td></tr>
+<tr><td>Order across collections</td><td>Not stated: events carry no sequence number.</td><td>none</td></tr>
+<tr><td>Restart</td><td>Nothing survives: the bus is in memory and keeps no cursor.</td><td><code>proofs/survey/events.md</code> (live-only)</td></tr>
+<tr><td>Resubscription</td><td>A new subscription sees only events published after it. Subscribe, then read state; reading first can miss an update.</td><td><code>ChangeDelivery.tla</code> <code>Red_ReadBeforeSubscribe</code></td></tr>
+<tr><td>Gap detection</td><td>The dropped counter, read with <code>check_and_reset_dropped()</code>. It is raised for every drop, but it wakes no reader: a reader that drained the buffer and read zero just before the count landed waits with nothing to wake it.</td><td><code>crates/foundation/events/tests/unit/channel_bus.rs</code> <code>raw_overflow_recorded_after_a_drain_is_counted_but_wakes_no_reader</code>; <code>ChangeDelivery.tla</code> <code>Red_CounterNoWake</code></td></tr>
+<tr><td>Combination</td><td>Not supported as the wake-up source of the pattern above.</td><td><code>ChangeDelivery.tla</code> <code>Red_CounterNoWake</code></td></tr>
+</tbody>
+</table>
+</div>
+<h3 id="graphql-subscription-over-sse"><a class="header" href="#graphql-subscription-over-sse">GraphQL subscription over SSE</a></h3>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Question</th><th>Answer</th><th>Evidence</th></tr>
+</thead>
+<tbody>
+<tr><td>Delivery</td><td>At most once, with the loss signalled: an overflow ends the stream before any result queued behind it.</td><td><code>crates/surfaces/http/tests/graphql_sse_recovery.rs</code> <code>overflow_ends_the_graphql_stream_before_a_queued_result</code>; <code>SseDelivery</code> <code>INV_DetectedLossEnds</code></td></tr>
+<tr><td>Duplicates</td><td>TBD, as for the event bus it is built on.</td><td>none yet</td></tr>
+<tr><td>Order within a collection</td><td>Commit-receipt order, as the event bus.</td><td><code>EventOrder.tla</code> <code>Ordered</code>, <code>INV_CommitOrder</code></td></tr>
+<tr><td>Order across collections</td><td>Not stated.</td><td>none</td></tr>
+<tr><td>Restart</td><td>The stream ends with the process; nothing resumes it.</td><td><code>proofs/survey/events.md</code> (live-only)</td></tr>
+<tr><td>Resubscription</td><td>A new stream sees only what is published after it. Subscribe, then read the journal.</td><td><code>ChangeDelivery.tla</code> <code>Red_ReadBeforeSubscribe</code></td></tr>
+<tr><td>Gap detection</td><td>The stream ends, and the end wakes a reader that already drained what it had.</td><td><code>crates/foundation/events/tests/unit/channel_bus.rs</code> <code>overflow_wakes_reader_that_drained_before_loss_was_recorded</code>; <code>SseDelivery</code> <code>LossEndsStream</code></td></tr>
+<tr><td>Combination</td><td>Supported: on every result and on the end of the stream (subscribing again first), read the update journal from the cursor.</td><td><code>ChangeDelivery.tla</code> <code>MC_ChangeDelivery_Green_Closing.cfg</code></td></tr>
+</tbody>
+</table>
+</div>
+<h3 id="document-change-notifications-subscribe_document_changes-subscribe_collection_changes"><a class="header" href="#document-change-notifications-subscribe_document_changes-subscribe_collection_changes">Document change notifications (<code>subscribe_document_changes</code>, <code>subscribe_collection_changes</code>)</a></h3>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Question</th><th>Answer</th><th>Evidence</th></tr>
+</thead>
+<tbody>
+<tr><td>Delivery</td><td>A lossless invalidation, not a revision stream: the changed documents’ state is written first, then the reader is woken. Revisions of one document coalesce into one pending entry.</td><td><code>crates/foundation/events/tests/document_changes.rs</code> <code>history_revisions_coalesce_without_changing_raw_events</code>, <code>publishing_races_with_draining_without_losing_a_wake</code></td></tr>
+<tr><td>Duplicates</td><td>Each published update is counted in exactly one batch; a document is reported again only for a later update.</td><td><code>crates/foundation/events/tests/document_changes.rs</code> <code>publishing_races_with_draining_without_losing_a_wake</code> (10 000 published, 10 000 counted), <code>distinct_document_overflow_is_one_bounded_resync_then_recovers</code></td></tr>
+<tr><td>Order within a collection</td><td>Not a sequence: a wake-up names documents, not an order.</td><td>none</td></tr>
+<tr><td>Order across collections</td><td>Not stated.</td><td>none</td></tr>
+<tr><td>Restart</td><td>Nothing survives.</td><td><code>proofs/survey/events.md</code> (live-only)</td></tr>
+<tr><td>Resubscription</td><td>Subscribe, then read; a subscription filtered to collections is woken only by them.</td><td><code>crates/foundation/events/tests/document_changes.rs</code> <code>collection_scope_ignores_other_collections</code>; <code>ChangeDelivery.tla</code> <code>Red_ReadBeforeSubscribe</code></td></tr>
+<tr><td>Gap detection</td><td>Too many distinct pending documents clear the set and set <code>resync_required</code>, once, with a wake-up.</td><td><code>crates/foundation/events/tests/document_changes.rs</code> <code>distinct_document_overflow_is_one_bounded_resync_then_recovers</code></td></tr>
+<tr><td>Combination</td><td>Supported: the recommended wake-up source for the pattern above. P2P merges feed it through the same <code>Update</code> event as local writes (<code>Message::as_update</code>); a test through a merge is TBD.</td><td><code>ChangeDelivery.tla</code> <code>MC_ChangeDelivery_Green_Coalescing.cfg</code>, <code>Red_WakeBeforeState</code></td></tr>
+</tbody>
+</table>
+</div>
+<h3 id="arrival-journal-_documentarrivals"><a class="header" href="#arrival-journal-_documentarrivals">Arrival journal (<code>_documentArrivals</code>)</a></h3>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Question</th><th>Answer</th><th>Evidence</th></tr>
+</thead>
+<tbody>
+<tr><td>Delivery</td><td>Durable, read by cursor. One row per document, however it arrived. In a collection with a <code>@policy</code>, a reader is handed only the rows of documents it may read that are neither deleted nor purged, through the update journal’s gate (<code>Gate::admits</code>); in a <code>@chunk</code> collection, only the rows of chunks whose parent it may read and whose parent’s current text uses them.</td><td><code>reqs/defra/change-delivery.md</code> <code>defra.events.arrivals.visibility</code>, <code>defra.events.arrivals.chunk</code>; <code>tools/integration-test/tests/testo/subscription/delivery/arrivals.rs</code>, <code>tools/integration-test/tests/testo/chunk/journal_visibility.rs</code>; <code>crates/database/db/tests/read/arrival_transactions.rs</code> <code>rollback_is_atomic_and_duplicate_arrivals_do_not_advance</code>; <code>CommitOrderedAppend.tla</code> (regolith)</td></tr>
+<tr><td>Duplicates</td><td>None: the document is the once key, so a create racing a merge of it keeps one row.</td><td><code>crates/database/db/tests/read/arrival_transactions.rs</code> <code>rollback_is_atomic_and_duplicate_arrivals_do_not_advance</code></td></tr>
+<tr><td>Order within a collection</td><td>Commit order, dense cursors from 1.</td><td><code>crates/database/db/tests/read/arrival_transactions.rs</code> <code>reversed_concurrent_commits_receive_cursors_in_commit_order</code></td></tr>
+<tr><td>Order across collections</td><td>None: each collection has its own cursors.</td><td>none</td></tr>
+<tr><td>Restart</td><td>The journal and a saved cursor survive a reopen. Retention across truncate, purge, backup restore and <code>drop_all</code>: TBD.</td><td><code>crates/database/db/tests/read/arrival_transactions.rs</code> <code>cursor_survives_database_reopen</code></td></tr>
+<tr><td>Resubscription</td><td>A read is a snapshot: the stored rows it covers are a dense prefix up to <code>head</code>. The rows a reader is handed skip those of documents it may not read (see Gap detection).</td><td><code>CommitOrderedAppend.tla</code> (regolith) snapshot prefix</td></tr>
+<tr><td>Gap detection</td><td>The stored rows are dense; in a read without <code>docID</code>, a row missing from storage in the read range is an error, never skipped. A <code>docID</code> read takes each cursor from the document’s once key and does not read the row, so it does not detect a missing row. The cursors a reader is handed are not: a row of a document it may not read, or of a deleted or purged document in a collection with a <code>@policy</code>, is passed silently and <code>next</code> moves past it (<code>arrivals::read</code>, <code>execute_arrivals_query</code>). A cursor past <code>head</code> fails with <code>arrival cursor is beyond this node's collection head</code> (a test through a client is TBD).</td><td><code>crates/database/db/src/event/arrivals.rs</code></td></tr>
+<tr><td>Combination</td><td>Read on wake-up, as the update journal.</td><td><code>ChangeDelivery.tla</code> (as for the update journal)</td></tr>
+</tbody>
+</table>
+</div>
+<h3 id="update-journal-_documentupdates"><a class="header" href="#update-journal-_documentupdates">Update journal (<code>_documentUpdates</code>)</a></h3>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Question</th><th>Answer</th><th>Evidence</th></tr>
+</thead>
+<tbody>
+<tr><td>Delivery</td><td>Durable, read by cursor: one row per update that changed its document, local or merged. A create adds no row. In a collection with a <code>@policy</code>, a reader is handed only the rows of documents it may read that are neither deleted nor purged; in a <code>@chunk</code> collection, only the rows whose parent document it may read; the others are hidden from it.</td><td><code>reqs/defra/change-delivery.md</code> <code>defra.events.delivery.merge-once</code>, <code>defra.events.delivery.visibility</code>, <code>defra.events.delivery.chunk</code>; <code>tools/integration-test/tests/testo/subscription/delivery/merge_once.rs</code>, <code>visibility.rs</code>, <code>tools/integration-test/tests/testo/chunk/journal_visibility.rs</code>; <code>DocumentUpdateJournal.tla</code> <code>INV_Once</code></td></tr>
+<tr><td>Duplicates</td><td>None: (collection, document short ID, block) is the once key, so a block merged a second time (by a handler that does not yet know it was applied) adds no row. A block the node already applied is skipped before the merge, from the durable head set (<code>DbMergeHandler::composite_was_applied</code>), so the once key is held by a database-level test only; no client-level test reaches a second merge. A truncate without a filter keeps the once keys of the rows it drops (only regolith writes them), and a document created again after it takes a new short ID, so its updates add rows again even when they repeat a dropped row’s DocID and block.</td><td><code>crates/database/db/tests/merge/update_journal.rs</code> <code>a_block_merged_again_by_another_handler_adds_no_second_row</code>; <code>ChangeDelivery.tla</code> <code>Red_ReMergeAppends</code>; <code>defra.events.delivery.retention</code>, <code>tools/integration-test/tests/testo/subscription/delivery/retention.rs</code> <code>a_document_recreated_after_a_full_truncate_adds_rows_again</code>; <code>UpdateJournalRetention.tla</code> <code>INV_EveryWriteHasRow</code>, <code>Red_DocId</code></td></tr>
+<tr><td>Order within a collection</td><td>Commit order, dense cursors from the oldest row still kept (1 until a truncate without a filter drops rows), for local writes and merges.</td><td><code>defra.events.delivery.order</code>; <code>crates/database/db/tests/read/update_transactions.rs</code> <code>commit_order_rollback_and_replayed_updates</code></td></tr>
+<tr><td>Order across collections</td><td>None: each collection has its own cursors.</td><td><code>ChangeDelivery.tla</code> (one collection; out of scope)</td></tr>
+<tr><td>Restart</td><td>The journal and a saved cursor survive a reopen with no gap and no duplicate. A row stays until its collection is truncated without a filter; no age or row count drops one, and a filtered truncate, a delete or a purge drops none. A truncate without a filter drops every row up to the head it read, a slice of 1,024 at a time from the oldest kept row, so the dropped rows are always one run from cursor 1, and <code>head</code> keeps counting, so no cursor is handed out twice. The truncate runs as several transactions and reads that head after its document deletes commit, so the rows of a document created while it runs can be dropped though the document survives; a reader holding a cursor before them is told to resync. A truncate that fails or crashes after deleting the documents and before dropping the rows leaves those rows until the next truncate without a filter; the truncate itself reports the failure. Retention across backup restore and <code>drop_all</code>: TBD.</td><td><code>defra.events.delivery.resume</code>, <code>defra.events.delivery.retention</code>; <code>crates/database/db/tests/read/update_transactions.rs</code> <code>updates_and_replay_checkpoint_survive_reopen</code>; <code>crates/database/db/tests/read/update_retention.rs</code>; <code>UpdateJournalRetention.tla</code> <code>INV_Prefix</code>, <code>Red_Anywhere</code>, <code>Red_Reset</code></td></tr>
+<tr><td>Resubscription</td><td>A read is a snapshot of rows up to <code>head</code>; a reader that saves its cursor with its effect resumes exactly.</td><td><code>ChangeDelivery.tla</code> <code>Red_CursorNotDurable</code></td></tr>
+<tr><td>Gap detection</td><td>The stored rows are dense from the oldest kept row: a row missing from storage above it is an error, and a cursor past <code>head</code> fails with <code>update cursor is beyond this node's collection head</code> through every client. The cursors a reader is handed are not dense: a row hidden from it (see Delivery) is passed silently, <code>next</code> moves past it, and no error is raised. A cursor whose next row a truncate dropped fails with <code>update cursor is no longer available on this node: resync the collection and read after cursor &lt;oldest&gt;</code>, and reading after <code>&lt;oldest&gt;</code> returns every row kept; it is never answered with the rows that are left.</td><td><code>defra.events.delivery.beyond-head</code>, <code>defra.events.delivery.visibility</code>, <code>defra.events.delivery.unavailable</code>; <code>UpdateJournalRetention.tla</code> <code>INV_NoSilentGap</code>, <code>Red_Skip</code>; <code>crates/database/db/tests/read/update_transactions.rs</code> <code>a_scan_is_closed_when_a_row_is_missing</code>; <code>crates/database/db/tests/read/update_visibility.rs</code> <code>a_deleted_private_documents_updates_are_shown_to_nobody</code></td></tr>
+<tr><td>Combination</td><td>The durable half of the pattern above, for the rows the reader is allowed to see.</td><td><code>ChangeDelivery.tla</code> <code>INV_ExactlyOnce</code>, <code>INV_CommitOrder</code>, <code>INV_HiddenNotShown</code>, <code>EventuallyObserved</code></td></tr>
+</tbody>
+</table>
+</div>
+<h3 id="what-counts-as-breaking"><a class="header" href="#what-counts-as-breaking">What counts as breaking</a></h3>
+<p>Weakening any answer above is a breaking change: a surface’s delivery class (at most
+once with a signal, lossless invalidation, durable), its order, its loss signal, or how
+long a journal cursor stays valid. Such a change says so in its PR and updates this
+section, the <code>defra.events.delivery</code> requirements and the models in the same change.</p>
 <h2 id="p2p-forwarding"><a class="header" href="#p2p-forwarding">P2P forwarding</a></h2>
 <p>Committed writes are handed to the replication broadcaster (push-to-replicators plus
 gossip): the broadcast marker is written durably, and only then does the committing
@@ -3370,14 +3899,15 @@ indexes (including Go-compatible encrypted indexes).</li>
 <p>Auth: bearer-token middleware, per-route NAC permission mapping, optional TLS.
 Defaults: <code>127.0.0.1:9181</code>, 300 s timeout, bounded concurrency.</p>
 <h2 id="cli-cratesentry-pointscli"><a class="header" href="#cli-cratesentry-pointscli">CLI (<code>crates/entry-points/cli</code>)</a></h2>
-<p><code>defra</code> starts a node (HTTP, optional pg-compat, iroh or libp2p, keyring-backed keys,
+<p><code>defra</code> starts a node (HTTP, optional pg-compat, P2P over pinc, keyring-backed keys,
 optional at-rest encryption, Vera or local ACP) and carries a full HTTP client surface
 (<code>defra client ...</code>: acp, backup, blocks, collections, documents, graphql, indexes,
-lens, p2p, txns, views), plus keyring, identity and SDL utilities.</p>
+lens, p2p, txns, views), plus a pinc hub (<code>defra hub</code>), keyring, identity and SDL
+utilities.</p>
 <h2 id="embedded-cratesentry-pointsdefra-node"><a class="header" href="#embedded-cratesentry-pointsdefra-node">Embedded (<code>crates/entry-points/defra-node</code>)</a></h2>
 <p>One node assembly, reached through <code>NodeBuilder</code>, which opens a regolith store (server or
 embedded sizing profile, in memory or at a path). The builder fills in one <code>NodeConfig</code>
-(transport: libp2p or iroh, signing, document ACP, node access control, query limits, sync
+(transport: pinc or none, signing, document ACP, node access control, query limits, sync
 knobs) and places the store on a pool (<code>storage::start_pool</code>); a node with no network starts
 no network runtime. FFI is built on it.</p>
 <h2 id="ffi-cratesentry-pointsffi"><a class="header" href="#ffi-cratesentry-pointsffi">FFI (<code>crates/entry-points/ffi</code>)</a></h2>

@@ -36,10 +36,10 @@
             const path_to_root = "../";
             const default_light_theme = "ayu";
             const default_dark_theme = "ayu";
-            window.path_to_searchindex_js = "../searchindex-b8b66ffb.js";
+            window.path_to_searchindex_js = "../searchindex-8c8bb8b8.js";
         </script>
         <!-- Start loading toc.js asap -->
-        <script src="../toc-8198d451.js"></script>
+        <script src="../toc-88eb4745.js"></script>
     </head>
     <body>
     <div id="mdbook-help-container">
@@ -224,8 +224,8 @@ replayed identically for later attempts. Failures of the provider fail closed
 <h3 id="owed-relationship-changes"><a class="header" href="#owed-relationship-changes">Owed relationship changes</a></h3>
 <p>The same bridge carries a relationship change made inside a transaction
 (<code>acp::outbox</code>). The in-transaction relationship call (<code>relationship_in_txn</code>, behind
-<code>Node::add_dac_actor_relationship_change_for_in_txn</code>, its delete counterpart and
-<code>Node::change_dac_actor_relationship_as</code>) does not refuse on an external provider: it
+<code>TxnNode::acting_for(actor).add_dac_actor_relationship</code>, its delete counterpart and
+<code>TxnNode::change_dac_actor_relationship</code>) does not refuse on an external provider: it
 <em>stages</em> the change, a record written in the transaction that commits or rolls back with
 its rows, and the provider is sent the change after the commit.</p>
 <p>The node’s HTTP relationship routes (<code>POST</code> and <code>DELETE /api/v0/acp/document/relationship</code>,
@@ -306,8 +306,8 @@ document during an outage.</li>
 </li>
 <li>
 <p><strong>Subjects the provider cannot be sent.</strong> A change whose subject is of a kind the
-provider cannot take (a userset or cross-object subject on the Cosmos provider, a typed
-wildcard on either) fails with <code>UnsupportedSubject</code> and records nothing. It could never
+provider cannot take (a userset or cross-object subject on a provider that takes none, a typed
+wildcard on any) fails with <code>UnsupportedSubject</code> and records nothing. It could never
 be submitted, and a delete of it would deny for ever.</p>
 </li>
 <li>
@@ -371,7 +371,7 @@ parked for a refusal of its own. Every refusal is published on the event bus as
 <code>acp-owed-change-refused</code>, with the change, the provider’s words and whether it stays
 parked. A change the provider cannot take at all is removed and counted in
 <code>discarded</code>, and is not published: the provider was asked nothing. A provider
-without a journal (Cosmos, a host’s own) is sent each change on its own with no
+without a journal (a host’s own) is sent each change on its own with no
 mark, as below. A change a node finds marked once it runs on such a provider has its
 mark cleared and is sent again: no journal is left to ask about its request, and it
 can take effect twice.</p>
@@ -409,8 +409,7 @@ submission cannot take effect after a later change of the same tuple: the node s
 the later change only after the earlier one, and both providers take one signer’s
 requests in order. vera.rs keeps one journaled request per worker and prepares the
 next only once that one has a verified receipt, so while the earlier submission is in
-flight nothing else is sent; Cosmos orders one signer’s transactions by account
-sequence. A provider supplied by a host has to give the same guarantee
+flight nothing else is sent. A provider supplied by a host has to give the same guarantee
 (<code>DocumentACP::submit_owed_change</code>). Two nodes that change one relationship through
 different workers are ordered by the provider alone, as they are for changes made
 outside a transaction.</p>
@@ -549,8 +548,8 @@ never does, and one the read did not see only denies more.</p>
 </li>
 </ul>
 <h3 id="verified-writes-on-an-external-provider"><a class="header" href="#verified-writes-on-an-external-provider">Verified writes on an external provider</a></h3>
-<p>A verified write (<code>Node::execute_verified_create_in_txn</code>,
-<code>Node::execute_verified_mutation_in_txn</code>) is one create, update or delete an embedder has
+<p>A verified write (<code>TxnNode::execute_verified_create</code>,
+<code>TxnNode::execute_verified_mutation</code>) is one create, update or delete an embedder has
 checked against its signer’s signature, run in a transaction the node owns. On a local
 ACP its authority is <em>bound</em>: decided inside the transaction and validated at the
 commit. An external provider cannot be bound that way. There its authority counts as
@@ -609,7 +608,8 @@ is younger than the light client’s freshness limit
 (<code>acp_light_client::FreshnessPolicy::default().max_age</code>, 30 seconds, with 15 seconds
 of allowed clock skew; set in <code>VeraRsProvider::connect</code>). It is never a local guess:
 the read path, the replicated-merge path and this one ask the same
-<code>VeraDocumentACP::check_doc_access</code>, and the node’s access cache is off for vera.rs
+<code>VeraDocumentACP::check_doc_access</code>, which keeps no decision cache of its own: only
+a decision read at a verified state is reused, keyed by that state
 (<code>DocumentACP::proves_decisions</code>). A provider that cannot be reached, or whose newest
 verified revision is older than that limit, gives no decision and the write is
 refused: it fails closed.</li>
@@ -617,8 +617,8 @@ refused: it fails closed.</li>
 <p>A user without the permission, a reader who may read but not update, and a revoked
 writer are refused, and nothing is written; the refusal is the one an ordinary update or
 delete gets (the document is not found, or not authorized), or the provider’s
-unavailability, not <code>WRITE_AUTHORITY_UNAVAILABLE</code>. On the Cosmos provider, which proves no
-decisions and keeps an access cache, <code>None</code> still needs a key the node holds.</p>
+unavailability, not <code>WRITE_AUTHORITY_UNAVAILABLE</code>. On a provider that proves no
+decisions, <code>None</code> still needs a key the node holds.</p>
 <p><strong>Freshness and revocations.</strong> The guarantee is the permission at the proof’s revision,
 not at the moment of admission. A decision is read at the light client’s newest verified
 revision and kept, for the same request and for later ones, under that revision’s state
@@ -632,8 +632,8 @@ write that was admitted commits. That is the rule, not a race.</p>
 of its call: <code>RequestContext::with_bearer</code> for a plain delegation, or
 <code>RequestContext::with_request_delegation</code> for one bound to that one change. A
 request-bound delegation covers one command, so a create and a grant beside it need two.</p>
-<p>A provider that gives the node nothing to check a delegation against (the Cosmos
-provider, which is passed its caller’s token as it is) admits a verified write with a key
+<p>A provider that gives the node nothing to check a delegation against (a host’s own,
+which is passed its caller’s token as it is) admits a verified write with a key
 the node holds and with nothing else: <code>Delegation(token)</code> is refused there.</p>
 <p>What is recorded. The staged relationship change keeps its token in its record and is
 submitted with it. The owed registration keeps its authority in its record too
@@ -644,17 +644,18 @@ sends nothing.</p>
 <h3 id="what-is-owed-after-the-commit"><a class="header" href="#what-is-owed-after-the-commit">What is owed after the commit</a></h3>
 <p>A commit on an external provider returns before the provider holds what the transaction
 owes it, and stands whatever the submission comes to. Four node calls say what it came
-to and act on it. Each takes the context of an authenticated caller.</p>
+to and act on it. Each runs as the caller its scope names (<code>Node::with_identity</code>), and
+the unscoped <code>Node</code> calls it as the node’s principal.</p>
 <div class="table-wrapper">
 <table>
 <thead>
 <tr><th>Call</th><th>What it does</th><th>Who may call</th></tr>
 </thead>
 <tbody>
-<tr><td><code>Node::owed_acp_as(context, actor)</code></td><td>lists what <code>actor</code> owes: the registrations of documents it created and the changes it staged</td><td><code>actor</code>, and the node’s principal (<code>Node::node_context</code>)</td></tr>
-<tr><td><code>Node::await_owed_acp_as(context, handle, deadline)</code></td><td>waits until what one committed transaction owes is settled or has come to rest, and says which</td><td>anyone authenticated; the node’s principal waits for every entry of the transaction, an actor for its own, and another actor’s entries neither show in its wait nor keep it</td></tr>
-<tr><td><code>Node::reauthorize_owed_acp_as(context, entry, credential)</code></td><td>records a fresh credential with one owed registration or change and submits it</td><td>the entry’s actor, and the node’s principal</td></tr>
-<tr><td><code>Node::abandon_owed_acp_change_as(context, seq)</code></td><td>deletes the record of a change the provider refused</td><td>the actor that staged it, and nobody else; the node’s principal for the changes it staged itself</td></tr>
+<tr><td><code>ScopedNode::owed_acp(actor)</code></td><td>lists what <code>actor</code> owes: the registrations of documents it created and the changes it staged</td><td><code>actor</code>, and the node’s principal (the unscoped <code>Node</code>)</td></tr>
+<tr><td><code>ScopedNode::await_owed_acp(txn, deadline)</code></td><td>waits until what one committed transaction owes is settled or has come to rest, and says which</td><td>anyone authenticated; the node’s principal waits for every entry of the transaction, an actor for its own, and another actor’s entries neither show in its wait nor keep it</td></tr>
+<tr><td><code>ScopedNode::reauthorize_owed_acp(entry, credential)</code></td><td>records a fresh credential with one owed registration or change and submits it</td><td>the entry’s actor, and the node’s principal</td></tr>
+<tr><td><code>ScopedNode::abandon_owed_acp_change(seq)</code></td><td>deletes the record of a change the provider refused</td><td>the actor that staged it, and nobody else; the node’s principal for the changes it staged itself</td></tr>
 </tbody>
 </table>
 </div>
@@ -727,7 +728,7 @@ the provider refused it once more, staged when the provider could not be reached
 <code>Discarded(entry)</code> when its record was deleted without the provider holding it.</p>
 <p>Every fresh credential is checked as a verified write’s is, whatever write the entry
 came from: it will be used when no request is there to vouch for it. A provider that
-gives the node nothing to check a delegation against (the Cosmos provider) therefore
+gives the node nothing to check a delegation against (a host’s own) therefore
 takes no delegation here. An entry there is sent again with a key the node holds
 (<code>SignerCredential::None</code>), or by a later request that itself carries the actor’s
 bearer.</p>
@@ -790,7 +791,7 @@ is presented by no request:</p>
 <li>a create whose request carries no bearer for its creator, by a creator whose key
 the node does not hold, commits, sends nothing at its commit and records no
 authority. Its registration is <code>awaiting_authority</code> in the report and takes a
-credential through <code>reauthorize_owed_acp_as</code>, or settles when a later request
+credential through <code>reauthorize_owed_acp</code>, or settles when a later request
 carries the creator’s bearer;</li>
 <li>no later submission finds one either: not the pass at start, not the settlement of
 an owed change, not a wait, and not another request that touches the document;</li>
@@ -847,6 +848,50 @@ guarantee: if anything it rested on changed, the commit loses, exactly like a da
 race. That symmetry is the entire trick, and the TLA+ models for ACP soundness and
 the deferred-ACP overlay pin it.</p>
 </blockquote>
+<h2 id="gated-document-creation"><a class="header" href="#gated-document-creation">Gated document creation</a></h2>
+<p>A resource can restrict who adds documents to its collection with a
+<code>collection</code> section. Here a book may be created only by someone who may
+<code>publish</code> for the book’s author:</p>
+<pre><code class="language-yaml">- name: book
+  permissions:
+    - name: read
+      expr: author-&gt;read
+  relations:
+    - name: author
+      types: [author]
+  collection:
+    create: author-&gt;publish
+</code></pre>
+<p>The collection binds the relation to an immutable relation field. Only a
+governed collection may bind one; the related collection uses the same policy.</p>
+<pre><code class="language-graphql">type Book @governed(root: "library") @policy(id: "POLICY_ID", resource: "book") {
+  title: String
+  author: Author @immutable @policy(relation: "author")
+}
+</code></pre>
+<p>At create the node derives <code>book:&lt;docID&gt;#author@author:&lt;_authorID&gt;</code> from the
+bound field and registers the document with it. Vera checks <code>create</code> over the
+stored relationships plus the derived ones and stores the owner and the derived
+relationships in one execution. The local engine accepts the section and gates
+nothing with it. Under Vera a create without an identity in a gated collection
+is refused before anything is written. The registration runs after the commit:
+until Vera holds it the document is hidden from everyone, and a registration Vera
+refuses is final, its document stays unregistered and hidden, its creator
+included. After creation the bound relation is discretionary: the owner may
+change it through the relationship API like any other.</p>
+<p>A receiver sharing the creator’s Vera deployment waits for the object’s
+registration. A replicated genesis is registered with the relationships derived
+from its merged fields.</p>
+<p>An embedder with changing device membership can implement
+<code>ReplicaOwnership::allows_foreign_registration</code> to query the provider before
+registering or adopting a replica. For a known local signer or an unavailable
+membership lookup, the receiving node waits for ordinary registration and
+read access. A lookup failure never queues a registration or creator grant.</p>
+<p>For an account-owned group, <code>DocumentACP::replica_group_member</code> verifies
+the active owner and the account’s direct grants at the same certified state.
+The receiver must itself hold a grant. Only then can an absent signer grant
+identify a nonmember. A missing group, wrong owner, receiver revocation, or
+unsettled local membership change leaves classification unavailable.</p>
 
                     </main>
 
