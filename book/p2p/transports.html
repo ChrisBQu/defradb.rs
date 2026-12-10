@@ -36,7 +36,7 @@
             const path_to_root = "../";
             const default_light_theme = "ayu";
             const default_dark_theme = "ayu";
-            window.path_to_searchindex_js = "../searchindex-34132cbe.js";
+            window.path_to_searchindex_js = "../searchindex-087cefb5.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../toc-88eb4745.js"></script>
@@ -184,9 +184,12 @@
                         <h1 id="transports-and-the-peer"><a class="header" href="#transports-and-the-peer">Transports and the peer</a></h1>
 <p>defradb.rs speaks one P2P transport, <a href="https://github.com/sourcenetwork/pinc">pinc</a>, in
 its own crate (<code>crates/database/pinc</code>). The sync engine it drives lives in
-<code>crates/database/p2p</code>.</p>
+<code>crates/database/p2p</code>. Go DefraDB nodes speak libp2p instead, which pinc does not, so a
+Go node and a Rust node cannot connect and documents do not replicate between them. Peer
+info and active peers list pinc addresses (<code>&lt;peer id&gt;@&lt;ip&gt;:&lt;port&gt;</code>), not Go’s
+multiaddrs (<code>/ip4/&lt;ip&gt;/tcp/&lt;port&gt;/p2p/&lt;peer id&gt;</code>).</p>
 <ul>
-<li><strong>Direct connections (QUIC over UDP)</strong>: every Defra protocol, embedder stream
+<li><strong>Direct connections (pinc’s own encrypted transport over UDP)</strong>: every Defra protocol, embedder stream
 protocols included, is a tagged stream on one connection per peer. One endpoint task
 owns all pinc state and is commanded over a bounded channel
 (<a href="https://github.com/sourcenetwork/defradb.rs/blob/main/crates/database/pinc/src/endpoint.rs"><code>crates/database/pinc/src/endpoint.rs</code></a>);
@@ -194,14 +197,26 @@ it runs on one edge thread over a nuclei UDP socket.</li>
 <li><strong>Topics through hubs</strong>: gossip head hints and the KMS key exchange are published on
 topics that hubs carry to every node that joined them
 (<a href="https://github.com/sourcenetwork/defradb.rs/blob/main/crates/database/pinc/src/topics.rs"><code>crates/database/pinc/src/topics.rs</code></a>).
-A node names its hubs (<code>net.pinc_hubs</code>); <code>defradb hub</code> runs one. A node that names
-none syncs only over direct requests. A topic message is at most 64 KiB: a larger
-publish fails with <code>GossipTooLarge</code> before anything is sent, and the KMS splits its
-key requests so that each request and its reply fit (470 keys a request).</li>
+A node names its hubs (<code>net.pinc_hubs</code>); <code>defradb hub</code> runs one. Topics go only
+through hubs, never peer to peer: a node that names none syncs only over direct
+requests, and a node takes a hub’s message only while it holds a session with some
+peer. A topic message is at most 64 KiB: an update
+announcement over that goes to every connected peer as a direct PushLog request
+instead, a larger raw publish fails with <code>GossipTooLarge</code> before anything is sent, and
+the KMS splits its key requests so that each request and its reply fit (459 keys a
+request).</li>
 <li><strong>Relay through a hub</strong>: <code>defradb hub --relay</code> (off by default) also relays sessions
 between its members, so two nodes behind NATs reach each other by peer id alone,
 without knowing each other’s address, until a direct path works. It relays over UDP
-only: a node whose UDP is blocked is not reached.</li>
+only unless the hub serves stream carriers: <code>--ws &lt;addr&gt;</code> takes WebSocket carriers and
+<code>--tcp &lt;addr&gt;</code> plain TCP ones (both imply <code>--relay</code>), and a node naming the hub’s
+<code>ws://</code>, <code>wss://</code> or <code>tcp://</code> ticket reaches it with no UDP path at all.</li>
+<li><strong>Hub members</strong>: a hub admits only the nodes it lists with <code>--member &lt;peer-id&gt;</code>
+(repeatable); with none listed it admits no one and warns at start. <code>--open</code> admits
+every node, as every hub did before members existed. A node the hub does not list
+gets no session with it: none of the hub’s topics and none of its relaying.
+<code>defradb hub --diagnostics</code> (off by default; <code>127.0.0.1:9173</code> with no address) serves
+how often the hub refused each peer at <code>GET /api/v1/hub/stats</code>, as JSON.</li>
 <li><strong>Peer exchange</strong>: a node hands each new peer the peers it is connected to, so peers of
 a peer connect (<a href="https://github.com/sourcenetwork/defradb.rs/blob/main/crates/database/pinc/src/exchange.rs"><code>crates/database/pinc/src/exchange.rs</code></a>).</li>
 </ul>
@@ -211,14 +226,24 @@ embedded node and the FFI. All P2P runs on the edge runtime
 The browser client runs no P2P.</p>
 <h2 id="binding-and-addresses"><a class="header" href="#binding-and-addresses">Binding and addresses</a></h2>
 <p><code>defradb start</code> binds <code>net.pinc_bind_addr</code>, <code>127.0.0.1</code> when unset, on
-<code>net.pinc_bind_port</code> (a port the OS picks when unset). Bound where other hosts can
-reach it with an empty <code>net.pinc_allowed_peers</code>, it logs a warning: any peer may
-connect. An embedder (<code>defra-node</code>, the FFI) that names no bind binds <code>127.0.0.1</code> on a
-port the OS picks too; it names <code>0.0.0.0:&lt;port&gt;</code> to listen on every interface.</p>
+<code>net.pinc_bind_port</code> (9171, Go’s port, when unset, so a restarted node comes back on the
+address its peers hold; <code>0</code> lets the OS pick a port, which may change on each start). Bound where
+other hosts can reach it with an empty <code>net.pinc_allowed_peers</code>, it logs a warning: any
+peer may connect. An embedder (<code>defra-node</code>, the FFI) that names no bind binds
+<code>127.0.0.1</code> on a port the OS picks, as a process may run more than one; it names
+<code>0.0.0.0:&lt;port&gt;</code> to listen on every interface.</p>
 <p>A node bound on a wildcard address lists one address per interface, never loopback or
 IPv6 link-local. The addresses in <code>net.pinc_public_addrs</code> (<code>--pinc-public-addrs</code>; for a
 hub, <code>--public-addr</code>), such as a public address in front of a NAT, are listed first.
 A hub on a wildcard bind with no address to list fails to start.</p>
+<p>A node holds at most <code>net.pinc_max_connections</code> (<code>--pinc-max-connections</code>; the FFI’s
+<code>pinc_max_connections</code>; 64 by default) established sessions with peers. pinc’s session
+table, which the hubs share, holds the power of two at or above it, about 360 KiB reserved
+per slot at start. A peer past either is refused, and no open session is closed to make
+room. pinc checks the limit when a dial starts and when an incoming handshake ends, not
+when a dial completes, so racing dials can go past it, up to the table
+(<a href="https://github.com/sourcenetwork/pinc/issues/786">pinc#786</a>). With P2P off the setting
+is not checked, like the other pinc settings.</p>
 <p>A block sync (a CAR fetch) waits <code>block_sync_timeout</code> (30 s by default; the FFI’s
 <code>p2p_block_sync_timeout_ms</code>) for a provider’s blocks.</p>
 <p>An embedder stream protocol’s stream is reset with code 7 at its deadline, even when the
@@ -235,7 +260,7 @@ through the node’s request path (<code>Node::execute_request</code>). Each pol
 recorded in the <code>defradb.pinc.stream.handler.hold</code> histogram.</p>
 <h2 id="peer-identity"><a class="header" href="#peer-identity">Peer identity</a></h2>
 <p>A node has one peer key (Ed25519, from the keyring: name <code>peer-key</code>); its seed is the
-pinc identity, and a peer is addressed as <code>&lt;peer id&gt;@&lt;udp address&gt;</code>. The QUIC layer
+pinc identity, and a peer is addressed as <code>&lt;peer id&gt;@&lt;udp address&gt;</code>. pinc’s handshake
 authenticates the connection; on top of it, an optional Defra identity challenge binds
 the peer’s Defra DID to the connection. An FFI node keeps its peer key in its store, so
 a node reopened on the same store keeps its peer id.</p>

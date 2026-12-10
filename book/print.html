@@ -37,7 +37,7 @@
             const path_to_root = "";
             const default_light_theme = "ayu";
             const default_dark_theme = "ayu";
-            window.path_to_searchindex_js = "searchindex-34132cbe.js";
+            window.path_to_searchindex_js = "searchindex-087cefb5.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-88eb4745.js"></script>
@@ -2083,8 +2083,12 @@ arrival entry: anything that reveals a document’s data goes through the same c
 <p>NAC is one policy over a single singleton object (the node), always local (no Vera
 option), with a lifecycle: not configured -&gt; enabled -&gt; (optionally) temporarily
 disabled -&gt; purged. It gates administrative surface: collection and index management,
-backup, P2P configuration, lens, views, and every management HTTP route (the route
-permission map lives in <a href="https://github.com/sourcenetwork/defradb.rs/blob/main/crates/surfaces/http/src/route_permissions.rs"><code>crates/surfaces/http/src/route_permissions.rs</code></a>). 51 node
+backup, P2P configuration, lens, views, and document reads and writes. The database
+core makes every decision, whichever surface (embedded, FFI, CLI, HTTP GraphQL or
+REST, subscriptions) the request came through, inside an explicit transaction as in
+autocommit; the HTTP server only authenticates the caller. A refused HTTP GraphQL
+request answers with a GraphQL error, a refused REST request answers 401, and a
+refused subscription sends one error and ends. 51 node
 permissions exist (<code>NodePermission::all</code>), each held by the owner and every admin and
 grantable on its own (<code>this + owner + admin</code>, <code>crates/engine/acp/src/nac/policy.rs</code>). The
 node’s own identity passes every check.</p>
@@ -3197,6 +3201,19 @@ blocking threads) running a round:</p>
 <li>poll its hook, which is the <a href="https://sourcenetwork.github.io/regolith/">regolith</a> <code>IoQueue</code> machinery,</li>
 <li>fire timers from its deadline queue (periodic jobs, the idle sweep).</li>
 </ol>
+<p><code>--worker-placement</code> (<code>DEFRA_WORKER_PLACEMENT</code>, <code>workers.placement</code>) places the workers
+and the network runtime’s threads alike. Linux defaults to <code>spread</code>, with the network
+runtime on cores of its own; macOS defaults to <code>unpinned</code>, since it refuses the pin. The
+CPU ledger that keeps pools apart is the process’s own, so processes that share a host
+plan the same cores and pin the same threads to them. Several processes on one set of
+CPUs run <code>unpinned</code>, which pins neither workers nor network threads and holds no CPU.</p>
+<p><code>auto</code> is an opt-in for an embedder or a test harness: it pins as <code>spread</code> when the
+process may run on only part of the host’s online CPUs (a container cpuset, <code>taskset</code>,
+systemd <code>CPUAffinity</code>), and runs unpinned otherwise. A narrowed set does not mean the CPUs
+are this process’s alone: containers given the same <code>--cpuset-cpus</code>, units under one
+systemd slice with <code>AllowedCPUs=</code>, or every process on a host booted with <code>isolcpus=</code>
+share one, and under <code>auto</code> each of them pins the same threads to the same CPUs in it.
+Those processes run <code>unpinned</code> too.</p>
 <p>Tasks are spawned with <code>spawn_local</code> and never migrate: a waker from any thread puts
 the task back on <em>its</em> worker’s run queue. Data-path futures need not be <code>Send</code>.</p>
 <h2 id="routing-at-the-edge"><a class="header" href="#routing-at-the-edge">Routing at the edge</a></h2>
@@ -3339,7 +3356,9 @@ count.</p>
 </blockquote>
 <div style="break-before: page; page-break-before: always;"></div>
 <h1 id="replication"><a class="header" href="#replication">Replication</a></h1>
-<p>Documents replicate as blocks, over pinc. This
+<p>Documents replicate as blocks, over pinc. Go DefraDB nodes speak libp2p, so a Go node
+and a Rust node cannot connect and do not replicate with each other: a network is all
+Rust nodes or all Go nodes. This
 part covers the transports, the push/pull mechanisms, and the discovery and admission
 machinery around them.</p>
 <ul>
@@ -3354,9 +3373,12 @@ inbound budgets, backpressure.</li>
 <h1 id="transports-and-the-peer"><a class="header" href="#transports-and-the-peer">Transports and the peer</a></h1>
 <p>defradb.rs speaks one P2P transport, <a href="https://github.com/sourcenetwork/pinc">pinc</a>, in
 its own crate (<code>crates/database/pinc</code>). The sync engine it drives lives in
-<code>crates/database/p2p</code>.</p>
+<code>crates/database/p2p</code>. Go DefraDB nodes speak libp2p instead, which pinc does not, so a
+Go node and a Rust node cannot connect and documents do not replicate between them. Peer
+info and active peers list pinc addresses (<code>&lt;peer id&gt;@&lt;ip&gt;:&lt;port&gt;</code>), not Go’s
+multiaddrs (<code>/ip4/&lt;ip&gt;/tcp/&lt;port&gt;/p2p/&lt;peer id&gt;</code>).</p>
 <ul>
-<li><strong>Direct connections (QUIC over UDP)</strong>: every Defra protocol, embedder stream
+<li><strong>Direct connections (pinc’s own encrypted transport over UDP)</strong>: every Defra protocol, embedder stream
 protocols included, is a tagged stream on one connection per peer. One endpoint task
 owns all pinc state and is commanded over a bounded channel
 (<a href="https://github.com/sourcenetwork/defradb.rs/blob/main/crates/database/pinc/src/endpoint.rs"><code>crates/database/pinc/src/endpoint.rs</code></a>);
@@ -3364,14 +3386,26 @@ it runs on one edge thread over a nuclei UDP socket.</li>
 <li><strong>Topics through hubs</strong>: gossip head hints and the KMS key exchange are published on
 topics that hubs carry to every node that joined them
 (<a href="https://github.com/sourcenetwork/defradb.rs/blob/main/crates/database/pinc/src/topics.rs"><code>crates/database/pinc/src/topics.rs</code></a>).
-A node names its hubs (<code>net.pinc_hubs</code>); <code>defradb hub</code> runs one. A node that names
-none syncs only over direct requests. A topic message is at most 64 KiB: a larger
-publish fails with <code>GossipTooLarge</code> before anything is sent, and the KMS splits its
-key requests so that each request and its reply fit (470 keys a request).</li>
+A node names its hubs (<code>net.pinc_hubs</code>); <code>defradb hub</code> runs one. Topics go only
+through hubs, never peer to peer: a node that names none syncs only over direct
+requests, and a node takes a hub’s message only while it holds a session with some
+peer. A topic message is at most 64 KiB: an update
+announcement over that goes to every connected peer as a direct PushLog request
+instead, a larger raw publish fails with <code>GossipTooLarge</code> before anything is sent, and
+the KMS splits its key requests so that each request and its reply fit (459 keys a
+request).</li>
 <li><strong>Relay through a hub</strong>: <code>defradb hub --relay</code> (off by default) also relays sessions
 between its members, so two nodes behind NATs reach each other by peer id alone,
 without knowing each other’s address, until a direct path works. It relays over UDP
-only: a node whose UDP is blocked is not reached.</li>
+only unless the hub serves stream carriers: <code>--ws &lt;addr&gt;</code> takes WebSocket carriers and
+<code>--tcp &lt;addr&gt;</code> plain TCP ones (both imply <code>--relay</code>), and a node naming the hub’s
+<code>ws://</code>, <code>wss://</code> or <code>tcp://</code> ticket reaches it with no UDP path at all.</li>
+<li><strong>Hub members</strong>: a hub admits only the nodes it lists with <code>--member &lt;peer-id&gt;</code>
+(repeatable); with none listed it admits no one and warns at start. <code>--open</code> admits
+every node, as every hub did before members existed. A node the hub does not list
+gets no session with it: none of the hub’s topics and none of its relaying.
+<code>defradb hub --diagnostics</code> (off by default; <code>127.0.0.1:9173</code> with no address) serves
+how often the hub refused each peer at <code>GET /api/v1/hub/stats</code>, as JSON.</li>
 <li><strong>Peer exchange</strong>: a node hands each new peer the peers it is connected to, so peers of
 a peer connect (<a href="https://github.com/sourcenetwork/defradb.rs/blob/main/crates/database/pinc/src/exchange.rs"><code>crates/database/pinc/src/exchange.rs</code></a>).</li>
 </ul>
@@ -3381,14 +3415,24 @@ embedded node and the FFI. All P2P runs on the edge runtime
 The browser client runs no P2P.</p>
 <h2 id="binding-and-addresses"><a class="header" href="#binding-and-addresses">Binding and addresses</a></h2>
 <p><code>defradb start</code> binds <code>net.pinc_bind_addr</code>, <code>127.0.0.1</code> when unset, on
-<code>net.pinc_bind_port</code> (a port the OS picks when unset). Bound where other hosts can
-reach it with an empty <code>net.pinc_allowed_peers</code>, it logs a warning: any peer may
-connect. An embedder (<code>defra-node</code>, the FFI) that names no bind binds <code>127.0.0.1</code> on a
-port the OS picks too; it names <code>0.0.0.0:&lt;port&gt;</code> to listen on every interface.</p>
+<code>net.pinc_bind_port</code> (9171, Go’s port, when unset, so a restarted node comes back on the
+address its peers hold; <code>0</code> lets the OS pick a port, which may change on each start). Bound where
+other hosts can reach it with an empty <code>net.pinc_allowed_peers</code>, it logs a warning: any
+peer may connect. An embedder (<code>defra-node</code>, the FFI) that names no bind binds
+<code>127.0.0.1</code> on a port the OS picks, as a process may run more than one; it names
+<code>0.0.0.0:&lt;port&gt;</code> to listen on every interface.</p>
 <p>A node bound on a wildcard address lists one address per interface, never loopback or
 IPv6 link-local. The addresses in <code>net.pinc_public_addrs</code> (<code>--pinc-public-addrs</code>; for a
 hub, <code>--public-addr</code>), such as a public address in front of a NAT, are listed first.
 A hub on a wildcard bind with no address to list fails to start.</p>
+<p>A node holds at most <code>net.pinc_max_connections</code> (<code>--pinc-max-connections</code>; the FFI’s
+<code>pinc_max_connections</code>; 64 by default) established sessions with peers. pinc’s session
+table, which the hubs share, holds the power of two at or above it, about 360 KiB reserved
+per slot at start. A peer past either is refused, and no open session is closed to make
+room. pinc checks the limit when a dial starts and when an incoming handshake ends, not
+when a dial completes, so racing dials can go past it, up to the table
+(<a href="https://github.com/sourcenetwork/pinc/issues/786">pinc#786</a>). With P2P off the setting
+is not checked, like the other pinc settings.</p>
 <p>A block sync (a CAR fetch) waits <code>block_sync_timeout</code> (30 s by default; the FFI’s
 <code>p2p_block_sync_timeout_ms</code>) for a provider’s blocks.</p>
 <p>An embedder stream protocol’s stream is reset with code 7 at its deadline, even when the
@@ -3405,7 +3449,7 @@ through the node’s request path (<code>Node::execute_request</code>). Each pol
 recorded in the <code>defradb.pinc.stream.handler.hold</code> histogram.</p>
 <h2 id="peer-identity"><a class="header" href="#peer-identity">Peer identity</a></h2>
 <p>A node has one peer key (Ed25519, from the keyring: name <code>peer-key</code>); its seed is the
-pinc identity, and a peer is addressed as <code>&lt;peer id&gt;@&lt;udp address&gt;</code>. The QUIC layer
+pinc identity, and a peer is addressed as <code>&lt;peer id&gt;@&lt;udp address&gt;</code>. pinc’s handshake
 authenticates the connection; on top of it, an optional Defra identity challenge binds
 the peer’s Defra DID to the connection. An FFI node keeps its peer key in its store, so
 a node reopened on the same store keeps its peer id.</p>
@@ -3504,12 +3548,12 @@ pending-DAG storage, and the retry sweep on a fixed interval. Overload at the ne
 edge waits on a semaphore; overload inside the node surfaces as queue depth, never as
 unbounded memory.</p>
 <blockquote>
-<p><strong>Why signed, expiring records instead of a DHT of availability.</strong> A peer’s claim
-“I hold collection X” is useless if stale: the fetch fan-out burns a round trip per
-dead claim. Expiry forces re-assertion; signatures make records unforgeable
-(availability claims become attributable); and the book of newest-valid-records is
-small, local and cheap to consult, where a global availability index would be a
-coordination point the design does not otherwise need.</p>
+<p><strong>Why signed, expiring records with a local address book.</strong> A record binds the
+addresses a peer can be dialed at to its identity. Expiry forces re-assertion;
+signatures make records unforgeable and attributable. Pinc keeps the newest valid
+records beside the local address book it fills from direct contact, and consults
+both. A global address index would be a coordination point the design does not
+otherwise need.</p>
 </blockquote>
 <div style="break-before: page; page-break-before: always;"></div>
 <h1 id="lens-migrations"><a class="header" href="#lens-migrations">Lens Migrations</a></h1>
@@ -3657,7 +3701,7 @@ wakes nobody (<code>Red_CounterNoWake</code>).</p>
 <tr><td>Order across collections</td><td>Not stated.</td><td>none</td></tr>
 <tr><td>Restart</td><td>The stream ends with the process; nothing resumes it.</td><td><code>proofs/survey/events.md</code> (live-only)</td></tr>
 <tr><td>Resubscription</td><td>A new stream sees only what is published after it. Subscribe, then read the journal.</td><td><code>ChangeDelivery.tla</code> <code>Red_ReadBeforeSubscribe</code></td></tr>
-<tr><td>Gap detection</td><td>The stream ends, and the end wakes a reader that already drained what it had.</td><td><code>crates/foundation/events/tests/unit/channel_bus.rs</code> <code>overflow_wakes_reader_that_drained_before_loss_was_recorded</code>; <code>SseDelivery</code> <code>LossEndsStream</code></td></tr>
+<tr><td>Gap detection</td><td>The stream ends, and the end wakes a reader that already drained what it had. A loss recorded after the last message, just before the queue ended, is checked on the end too, so it ends the stream for a resync instead of reading as a plain complete.</td><td><code>crates/foundation/events/tests/unit/channel_bus.rs</code> <code>overflow_wakes_reader_that_drained_before_loss_was_recorded</code>; <code>crates/database/db/tests/stream/delivery.rs</code> <code>a_loss_recorded_before_the_queue_ended_is_a_resync_not_a_plain_end</code>, <code>a_queue_that_ends_without_a_loss_completes_without_a_resync</code>; <code>SseDelivery</code> <code>LossEndsStream</code>, <code>DeliveryFrames</code> <code>INV_LossReported</code></td></tr>
 <tr><td>Combination</td><td>Supported: on every result and on the end of the stream (subscribing again first), read the update journal from the cursor.</td><td><code>ChangeDelivery.tla</code> <code>MC_ChangeDelivery_Green_Closing.cfg</code></td></tr>
 </tbody>
 </table>
@@ -3682,6 +3726,28 @@ reads a client’s own updates back. Go has no such header and ignores it.</p>
 </thead>
 <tbody>
 <tr><td>Which events are skipped</td><td>Exactly the events whose tag equals the subscription’s; a subscription or event without a tag skips nothing.</td><td><code>reqs/defra/change-delivery.md</code> <code>defra.events.origin.skip-own</code>; <code>tools/integration-test/tests/testo/subscription/with_origin.rs</code>; <code>SseDelivery</code> <code>origin_skips_only_own</code>; <code>SubscriptionOrigin.tla</code> <code>INV_NoQueryForOwn</code>, <code>INV_OthersDelivered</code></td></tr>
+</tbody>
+</table>
+</div>
+<h3 id="skipping-another-collections-updates"><a class="header" href="#skipping-another-collections-updates">Skipping another collection’s updates</a></h3>
+<p>A GraphQL subscription whose root field is a plain collection selection reads one collection. When the stream
+opens it resolves that collection’s stable ID, once, and from then on skips, before building the query, an
+update another collection published, so a node serving many idle streams pays no query for collections they do
+not read. A relation or <code>_join</code> selection still reads its root collection alone, and <code>_commits</code>, root aggregates
+and the journal’s own fields name no collection, so they keep every update exactly as before. A view keeps every
+update too: its rows come from its source query, whose writes carry the source’s collection ID. The update’s
+collection is read through <code>Update::observation_collection_id</code>; comparing <code>collection_id</code> would drop a chunk
+rebuild or a merge of the subscribed collection, whose <code>collection_id</code> is a version ID. Filtering needs the
+collection to resolve when the stream opens: a stream whose lookup fails then (traced as a warning) stays
+unfiltered for its whole life, and keeps every update rather than going silent. Go filters the same way for a
+plain <code>Select</code>, views included (<code>#4909</code>), and fails the subscription when the lookup fails.</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Question</th><th>Answer</th><th>Evidence</th></tr>
+</thead>
+<tbody>
+<tr><td>Which events are skipped</td><td>Exactly another collection’s, once the stream resolved its collection at open, each counted and traced when it reaches the collection filter (the origin filter runs first); an update of the subscribed collection is never skipped for its collection, and a selection naming no collection, a view, or a stream whose collection did not resolve skips nothing.</td><td><code>reqs/defra/change-delivery.md</code> <code>defra.events.collection.skip-other</code>, <code>.own</code>, <code>.root</code>, <code>.unfiltered</code>; <code>tools/integration-test/tests/testo/subscription/with_collection.rs</code>; <code>crates/database/db/tests/stream/delivery.rs</code>; <code>SubscriptionCollection.tla</code> <code>INV_NoQueryForOther</code>, <code>INV_SameSkipped</code>; <code>SseDelivery</code> <code>collection_skip_only_other</code>, <code>same_collection_queried</code>, <code>version_id_would_be_skipped</code></td></tr>
 </tbody>
 </table>
 </div>
@@ -3910,8 +3976,9 @@ pool, the engine, the query pipeline.</p>
 <h2 id="http-cratessurfaceshttp"><a class="header" href="#http-cratessurfaceshttp">HTTP (<code>crates/surfaces/http</code>)</a></h2>
 <p>An axum server on the edge, with data-path routes moved onto the pool:</p>
 <ul>
-<li><strong>GraphQL</strong> at <code>POST/GET /api/v0/graphql</code>, subscriptions over the WebSocket
-<code>/graphql/ws</code>; Go-compatible API prefixes mounted beside the Rust ones.</li>
+<li><strong>GraphQL</strong> at <code>POST/GET /api/v0/graphql</code> (GET runs queries only and refuses a
+mutation), subscriptions over the WebSocket <code>/graphql/ws</code>; Go-compatible API
+prefixes mounted beside the Rust ones.</li>
 <li><strong>Transaction routes</strong> (<code>/tx</code>): begin, commit, discard, in-transaction schema and
 document work (see <a href="#explicit-transactions">Explicit transactions</a>).</li>
 <li><strong>Collections REST</strong>: documents by DocID, describe, exists, versions, truncate;
@@ -4009,7 +4076,7 @@ entries, by book chapter:</p>
 <tr><td>The worker pool (<a href="#the-worker-pool">Threading</a>)</td><td><a href="https://github.com/sourcenetwork/defradb.rs/blob/main/proofs/tla/DefaultPool.tla"><code>DefaultPool.tla</code></a>, <a href="https://github.com/sourcenetwork/defradb.rs/blob/main/proofs/tla/CpuLedger.tla"><code>CpuLedger.tla</code></a> (TLA+ and Lean)</td></tr>
 <tr><td>Lens epoch ticks</td><td>lens tick models</td></tr>
 <tr><td>KMS distribution and replay (<a href="#api-surfaces">API</a>)</td><td><a href="https://github.com/sourcenetwork/defradb.rs/blob/main/proofs/tla/Kms.tla"><code>Kms.tla</code></a>, <a href="https://github.com/sourcenetwork/defradb.rs/blob/main/proofs/tla/EncryptedLwwReplay.tla"><code>EncryptedLwwReplay.tla</code></a></td></tr>
-<tr><td>P2P: replication, providers, admission (<a href="#push-and-pull">Replication</a>)</td><td>DAG convergence, replicator lifecycle, sync ownership, gossip, service-record and reply-driven-fetch families</td></tr>
+<tr><td>P2P: replication, providers, admission (<a href="#push-and-pull">Replication</a>)</td><td>DAG convergence, replicator lifecycle, sync ownership, gossip and reply-driven-fetch families</td></tr>
 <tr><td>JWT issuer binding</td><td><a href="https://github.com/sourcenetwork/defradb.rs/blob/main/proofs/tla/Jwt.tla"><code>Jwt.tla</code></a></td></tr>
 <tr><td>Index maintenance, unique resolution (<a href="#indexes">Indexes</a>)</td><td>index reconciliation + unique resolution models</td></tr>
 </tbody>
